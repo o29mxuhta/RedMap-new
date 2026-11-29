@@ -242,6 +242,7 @@ assert(h.attribution.indexOf('OpenStreetMap') !== -1, 'attribution credits OpenS
 assert(h.attribution.indexOf('Leaflet') === -1 && h.attribution.indexOf('Protomaps') === -1,
   'attribution carries no library links');
 assert(h.bannerText.indexOf('WebGL') !== -1, 'banner explains the WebGL failure');
+assert(h.bannerText.indexOf('\u2066WebGL\u2069') !== -1, 'banner isolates the Latin word so RTL text keeps its order');
 
 recoveryDone.then(function () {
   console.log('webgl-fallback: ' + passed + ' passed, ' + failed + ' failed');
