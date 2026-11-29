@@ -190,7 +190,8 @@ function fakePmtiles(failOn) {
         if (failOn === url) return Promise.reject(new Error('boom'));
         return Promise.resolve({ data: new ArrayBuffer(length), etag: 'x', cacheControl: '', expires: '' });
       };
-    }
+    },
+    PMTiles: function (source) { this.source = source; }
   };
   return { lib: lib, calls: calls };
 }
@@ -198,7 +199,8 @@ function fakePmtiles(failOn) {
 var fp = fakePmtiles('https://slim.example/m.pmtiles');
 var swapped = 0;
 var rs = h.makeRecoveringSource(fp.lib, 'https://slim.example/m.pmtiles', 'https://orig.example/m.pmtiles', function () { swapped++; });
-assert(typeof rs === 'object' && rs.getKey() === 'https://slim.example/m.pmtiles', 'recovering source wraps slim url');
+assert(typeof rs === 'object' && rs.source && rs.source.getKey() === 'https://slim.example/m.pmtiles', 'recovering source wraps slim url in a PMTiles instance');
+rs = rs.source; // the PMTiles wrapper delegates getBytes to the recovering source
 function step(fn) { return Promise.resolve().then(fn); }
 var recoveryDone = step(function () {
   return rs.getBytes(0, 100).then(function () {
@@ -215,7 +217,7 @@ var recoveryDone = step(function () {
   assert(fp.calls.join('|') === 'https://slim.example/m.pmtiles:0|https://orig.example/m.pmtiles:0',
     'later reads go to the original archive');
   var fp2 = fakePmtiles(null);
-  var rs2 = h.makeRecoveringSource(fp2.lib, 'https://slim.example/m.pmtiles', 'https://orig.example/m.pmtiles');
+  var rs2 = h.makeRecoveringSource(fp2.lib, 'https://slim.example/m.pmtiles', 'https://orig.example/m.pmtiles').source;
   var ab = { aborted: true };
   return rs2.getBytes(0, 100, ab).then(function () {
     assert(false, 'abort must not swap archives');
