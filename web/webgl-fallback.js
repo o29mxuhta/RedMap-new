@@ -1,0 +1,829 @@
+/*
+ * webgl-fallback.js — 2D-canvas fallback map for browsers where MapLibre's
+ * WebGL map cannot start (driver/GPU failure, blocked context), plus a manual
+ * test mode via ?renderer=simple.
+ *
+ * What it does when active:
+ *   - Loads Leaflet + protomaps-leaflet from unpkg (same CDN the page already
+ *     uses for maplibre/pmtiles; no API keys, tiles stay self-hosted PMTiles).
+ *   - Replaces the map with a Leaflet canvas map that renders the SAME PMTiles
+ *     basemap with the SAME warm light flavor / stock dark flavor, the Israel
+ *     border drawn from locations_polygons.json `_border` (casing + core, like
+ *     the MapLibre map), the dimmed-surroundings veil, the zone mesh, and the
+ *     alert overlays.
+ *   - Installs a small maplibregl-compatible shim (createMap + Marker/Popup/
+ *     LngLat/LngLatBounds) so the rest of index.html runs unchanged: all alert
+ *     coloring, panel highlight, history repaint and shelter-time labels flow
+ *     through setFeatureState exactly as on the WebGL map.
+ *
+ * Deliberate limitations versus the WebGL map (kept out to stay small):
+ * heatmap/ellipse/prediction layers are accepted but not painted; layer-event
+ * delegation only exists for 'alerts-hit' clicks; flyTo is an animated jump.
+ *
+ * The pure helpers are exposed as window.__redmapFallback.helpers so
+ * tests/webgl-fallback.test.js can exercise them in node.
+ */
+(function () {
+  'use strict';
+
+  var LEAFLET_CSS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+  var LEAFLET_JS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
+  var PROTOMAPS_LEAFLET_JS = 'https://unpkg.com/protomaps-leaflet@5.1.0/dist/protomaps-leaflet.js';
+
+  // ---------- pure helpers (also unit-tested) ----------
+
+  function webglAvailable() {
+    try {
+      var c = document.createElement('canvas');
+      return !!(window.WebGLRenderingContext &&
+        (c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl')));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function fallbackRequested(search) {
+    try {
+      return new URLSearchParams(search || '').get('renderer') === 'simple';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Light flavor = stock protomaps "light" overridden with the same WARM palette
+  // the MapLibre style uses (WARM_FLAVOR in index.html). Dark = stock "dark",
+  // matching the WebGL map, which uses basemaps.themes.black in dark mode.
+  var WARM = {
+    background: '#f5f0e8', earth: '#f5f0e8', park_a: '#d1e8c8', park_b: '#a8d890',
+    hospital: '#f0e0e0', industrial: '#e0e8ec', school: '#f0e8d8', wood_a: '#c8d8b0',
+    wood_b: '#8cc880', pedestrian: '#f0ebe0', scrub_a: '#d8e8d0', scrub_b: '#a0d090',
+    sand: '#f0e8c0', beach: '#f0e8c0', aerodrome: '#e8e8f0', runway: '#f0f0f8',
+    water: '#aad3df', buildings: '#e8dfd6', minor_service_casing: '#e4ddd4',
+    minor_casing: '#e4ddd4', link_casing: '#e0c840', major_casing_early: '#e0c840',
+    major_casing_late: '#e0c840', highway_casing_early: '#e0a820', highway_casing_late: '#e0a820',
+    other: '#f5f0ea', minor_service: '#fafafa', minor_a: '#fafafa', minor_b: '#ffffff',
+    link: '#fde090', major: '#fde090', highway: '#f8c840',
+    city_label: '#333333', city_label_halo: '#ffffff', subplace_label: '#666666',
+    subplace_label_halo: '#f5f0e8', state_label: '#888888', state_label_halo: '#f5f0e8',
+    boundaries: '#555555', country_label: '#888888',
+    landcover: {
+      grassland: 'rgba(195,235,180,1)', barren: 'rgba(245,235,200,1)',
+      urban_area: 'rgba(228,222,212,1)', farmland: 'rgba(215,235,200,1)',
+      glacier: 'rgba(255,255,255,1)', scrub: 'rgba(220,235,200,1)',
+      forest: 'rgba(185,225,190,1)'
+    }
+  };
+
+  function buildFlavor(baseLight, baseDark, isDark) {
+    if (isDark) return baseDark;
+    var out = {};
+    for (var k in baseLight) out[k] = baseLight[k];
+    for (var k2 in WARM) out[k2] = WARM[k2];
+    return out;
+  }
+
+  // Place-label rules, matching the WebGL look:
+  //  - locality labels are CENTERED on the town point at every zoom (stock
+  //    protomaps-leaflet draws z<=8 localities as a dot with a right-offset
+  //    label; replaced with a CenteredTextSymbolizer).
+  //  - The library's own z>=9 locality rule ships without stroke/width
+  //    attributes; its draw then throws mid-pass and silently kills ALL labels
+  //    (and the tile-done callback). Patched with halo stroke/width.
+  function patchLabelRules(protomapsL, labelRules, flavor) {
+    function attr(v) { return { get: function () { return v; } }; }
+    var g = null, l9 = null, i;
+    for (i = 0; i < labelRules.length; i++) {
+      var r = labelRules[i];
+      if (r.dataLayer !== 'places') continue;
+      if (r.maxzoom === 8) g = r;
+      if (r.minzoom === 9) l9 = r;
+    }
+    if (l9 && l9.symbolizer && l9.symbolizer.centered && l9.symbolizer.centered.symbolizer) {
+      var inn = l9.symbolizer.centered.symbolizer;
+      if (inn.stroke === undefined) inn.stroke = attr(flavor.city_label_halo);
+      if (inn.width === undefined) inn.width = attr(1);
+    }
+    if (g) {
+      g.symbolizer = new protomapsL.CenteredTextSymbolizer({
+        labelProps: ['name:he', 'name'],
+        fill: flavor.city_label,
+        stroke: flavor.city_label_halo,
+        width: 1,
+        lineHeight: 1.2,
+        font: '400 12px sans-serif'
+      });
+    }
+    return labelRules;
+  }
+
+  // Foreign borders: keep only the dashed grey neighbour-country lines, exactly
+  // the filter the WebGL style uses; Israel's own border and disputed outlines
+  // come from locations_polygons.json `_border`, never from OSM boundaries.
+  function patchBoundaryRules(paintRules, isDark) {
+    var found = [];
+    for (var i = 0; i < paintRules.length; i++) {
+      if (paintRules[i].dataLayer === 'boundaries') found.push(paintRules[i]);
+    }
+    if (!found.length) return paintRules;
+    var b0 = found[0];
+    b0.filter = function (z, f) {
+      var p = (f && f.props) || {};
+      var disp = p.disputed === true || p.disputed === 'true' || p.disputed === 'yes';
+      return (p.kind_detail !== undefined ? p.kind_detail <= 2 : true) &&
+        !disp && p.adm0_l !== 'ISR' && p.adm0_r !== 'ISR';
+    };
+    b0.symbolizer.color = { get: function () { return isDark ? '#b8b8b8' : '#8a8a8a'; } };
+    b0.symbolizer.width = { get: function () { return 1.3; } };
+    b0.symbolizer.opacity = { get: function () { return 0.75; } };
+    b0.symbolizer.dash = [4, 3];
+    for (var j = 1; j < found.length; j++) found[j].filter = function () { return false; };
+    return paintRules;
+  }
+
+  // Zone-mesh line style. Same colors as the WebGL alerts-borders layer
+  // (#9ca3af light / #8f9aa8 dark) and the same zoom interpolation, scaled up
+  // because a thin SVG stroke reads weaker than a GL line at equal width x
+  // opacity (tuned against side-by-side screenshots, approved by the site owner).
+  function piecewise(z, p1, p2, p3) {
+    var zs = [p1[0], p2[0], p3[0]], vs = [p1[1], p2[1], p3[1]];
+    if (z <= zs[0]) return vs[0];
+    if (z >= zs[2]) return vs[2];
+    var i = z < zs[1] ? 0 : 1;
+    return vs[i] + (z - zs[i]) * (vs[i + 1] - vs[i]) / (zs[i + 1] - zs[i]);
+  }
+
+  function meshPaint(isDark, z) {
+    return {
+      color: isDark ? '#8f9aa8' : '#9ca3af',
+      weight: isDark ? piecewise(z, [6, 0.4], [8, 0.7], [11, 1.0])
+                     : piecewise(z, [6, 0.75], [8, 1.3], [11, 1.9]),
+      opacity: isDark ? piecewise(z, [6, 0.16], [8, 0.28], [11, 0.42])
+                      : piecewise(z, [6, 0.28], [8, 0.47], [11, 0.68]),
+      fill: false, fillOpacity: 0, fillColor: 'transparent'
+    };
+  }
+
+  function veilPaint(isDark) {
+    return {
+      stroke: false,
+      fillColor: isDark ? '#0c0e13' : '#9aa1a8',
+      fillOpacity: isDark ? 0.34 : 0.16,
+      interactive: false
+    };
+  }
+
+  function borderPaints(isDark) {
+    return {
+      casing: { color: isDark ? '#000000' : '#ffffff', opacity: 0.45, weight: 4.4 },
+      core: { color: isDark ? '#b3b3b3' : '#565656', opacity: 0.95, weight: 2.2 }
+    };
+  }
+
+  var ATTRIBUTION = '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
+
+  var BANNER_TEXT = 'הדפדפן לא הצליח להפעיל WebGL — מוצגת מפה חלופית פשוטה. כל ההתרעות ממשיכות להתעדכן.';
+  var BANNER_TEXT_FORCED = 'מצב מפה פשוטה (?renderer=simple) — ללא WebGL.';
+
+  // Point-in-polygon (ray cast) for a [lng,lat] ring.
+  function pointInRing(lng, lat, ring) {
+    var inside = false;
+    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      var xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+      if (((yi > lat) !== (yj > lat)) &&
+          (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi)) inside = !inside;
+    }
+    return inside;
+  }
+
+  function ringCentroid(ring) {
+    var pts = ring;
+    var n0 = pts.length;
+    // GeoJSON rings repeat the first point at the end; don't count it twice.
+    if (n0 > 1 && pts[0][0] === pts[n0 - 1][0] && pts[0][1] === pts[n0 - 1][1]) n0--;
+    var sx = 0, sy = 0;
+    for (var i = 0; i < n0; i++) { sx += pts[i][0]; sy += pts[i][1]; }
+    return [sx / n0, sy / n0]; // [lng, lat]
+  }
+
+  // ---------- library bootstrap (runs synchronously during page parse) ------
+
+  var forced = fallbackRequested(typeof location !== 'undefined' ? location.search : '');
+  var needed = forced || !webglAvailable();
+  if (needed && typeof document !== 'undefined') {
+    document.write('<link rel="stylesheet" href="' + LEAFLET_CSS + '">');
+    document.write('<script src="' + LEAFLET_JS + '"><\/script>');
+    document.write('<script src="' + PROTOMAPS_LEAFLET_JS + '"><\/script>');
+  }
+
+  function installBanner(text) {
+    var bar = document.createElement('div');
+    bar.textContent = text;
+    bar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);' +
+      'z-index:100001;background:#b45309;color:#fff;border-radius:8px;padding:6px 14px;' +
+      'font-size:13px;font-weight:600;box-shadow:0 1px 6px rgba(0,0,0,.3);direction:rtl;font-family:Arial';
+    document.body.appendChild(bar);
+  }
+
+  function installStyles(isDark) {
+    var st = document.createElement('style');
+    st.textContent =
+      // Leaflet only reveals a tile once its load callback fires; a label-pass
+      // hiccup must never leave a painted tile hidden.
+      '.leaflet-tile{visibility:inherit !important}' +
+      '@keyframes fbpulse{0%{fill-opacity:.5}50%{fill-opacity:.25}100%{fill-opacity:.5}}' +
+      '.fb-alert-label{background:#b91c1c;color:#fff;border:1.5px solid #7f1d1d;font-weight:700;' +
+      'border-radius:6px;font-size:13px;padding:1px 6px;box-shadow:0 1px 4px rgba(0,0,0,.35);' +
+      'white-space:nowrap;pointer-events:none}' +
+      '.leaflet-control-attribution{background:' + (isDark ? 'rgba(20,20,20,.55)' : 'rgba(255,255,255,.55)') + '!important;' +
+      'color:#9ca3af!important;font-size:10px!important;padding:1px 6px!important;direction:ltr}' +
+      '.leaflet-control-attribution a{color:#9ca3af!important;text-decoration:none}';
+    document.head.appendChild(st);
+  }
+
+  // ---------- the shim ----------
+
+  function isDarkNow() {
+    return document.body.classList.contains('dark');
+  }
+
+  function createMap(options) {
+    var L = window.L, P = window.protomapsL;
+    if (!L || !P) throw new Error('webgl-fallback: leaflet/protomaps-leaflet not loaded');
+
+    installStyles(isDarkNow());
+    installBanner(forced ? BANNER_TEXT_FORCED : BANNER_TEXT);
+
+    var container = typeof options.container === 'string'
+      ? document.getElementById(options.container) : options.container;
+
+    var listeners = {};        // type -> [ {layer, fn} ]
+    var featureState = {};     // sourceId -> id -> state
+    var sources = {};          // id -> {type, data, setData()}
+    var layers = {};           // id -> {def, paint:{}, layout:{}}
+    var layerOrder = [];
+    var alertLabelMarkers = {}; // zone name -> L.Marker
+
+    var map = L.map(container, {
+      center: options.center ? [options.center[1], options.center[0]] : [31.4, 35.0],
+      zoom: options.zoom || 7,
+      minZoom: options.minZoom || 6.8,
+      zoomControl: false,
+      attributionControl: false,
+      fadeAnimation: false,
+      zoomAnimation: true
+    });
+    L.control.zoom({ position: 'topleft' }).addTo(map);
+    L.control.attribution({ position: 'bottomright', prefix: false })
+      .addAttribution(ATTRIBUTION).addTo(map);
+
+    var basemapLayer = null;
+    var meshLayer = null, veilLayer = null, borderCasing = null, borderCore = null;
+    var alertsFill = null, alertsGlow = null, alertsStroke = null;
+    var borderLL = null;
+
+    function fire(type, e) {
+      var list = listeners[type] || [];
+      e = e || {};
+      e.type = type;
+      e.point = e.point || (e.lngLat ? map.latLngToContainerPoint([e.lngLat.lat, e.lngLat.lng]) : undefined);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].layer) {
+          var feats = featuresAt(e.lngLat);
+          if (!feats.length) continue;
+          e.features = feats;
+        }
+        try { list[i].fn(e); } catch (err) { console.error('fallback listener', type, err); }
+      }
+    }
+
+    function featuresAt(lngLat) {
+      var out = [];
+      var src = sources['alerts-source'];
+      if (!src || !src.data || !lngLat) return out;
+      var feats = src.data.features || [];
+      for (var i = 0; i < feats.length; i++) {
+        var geom = feats[i].geometry;
+        if (!geom || geom.type !== 'Polygon') continue;
+        if (pointInRing(lngLat.lng, lngLat.lat, geom.coordinates[0])) {
+          out.push({ id: feats[i].id, properties: feats[i].properties, geometry: geom });
+        }
+      }
+      return out;
+    }
+
+    // ----- basemap -----
+    function currentFlavor() {
+      var base = isDarkNow() ? P.flavors.dark : P.flavors.light;
+      return buildFlavor(P.flavors.light, P.flavors.dark, isDarkNow());
+    }
+
+    function buildBasemap() {
+      var isDark = isDarkNow();
+      var flavor = buildFlavor(P.flavors.light, P.flavors.dark, isDark);
+      var paintRules = patchBoundaryRules(P.paintRules(flavor), isDark);
+      var labelRules = patchLabelRules(P, P.labelRules(flavor, 'he'), flavor);
+      var url = pmtilesUrl(options.style);
+      if (basemapLayer) { map.removeLayer(basemapLayer); basemapLayer = null; }
+      basemapLayer = P.leafletLayer({
+        url: url,
+        paintRules: paintRules,
+        labelRules: labelRules,
+        backgroundColor: flavor.background,
+        attribution: ATTRIBUTION
+      });
+      basemapLayer.addTo(map);
+      if (basemapLayer.bringToBack) basemapLayer.bringToBack();
+      // Cross-tile labels land after neighbours render; one extra pass settles them.
+      setTimeout(function () {
+        try { basemapLayer && basemapLayer.rerenderTiles(); } catch (e) {}
+      }, 2500);
+    }
+
+    function pmtilesUrl(style) {
+      try {
+        var u = style && style.sources && style.sources.protomaps && style.sources.protomaps.url;
+        if (u && u.indexOf('pmtiles://') === 0) return u.slice('pmtiles://'.length);
+        if (u) return u;
+      } catch (e) {}
+      return 'https://assets.redmap.dev/middle-east.slim-20261102.pmtiles';
+    }
+
+    // ----- static overlays (border, veil, mesh) -----
+    var POLYGONS_URL = 'locations_polygons.json';
+    var zonesReady = false;
+    var pendingFeatures = null; // alerts-source data waiting for zones fetch
+
+    fetch(POLYGONS_URL).then(function (r) { return r.json(); }).then(function (d) {
+      borderLL = (d._border || []).map(function (p) { return [p[1], p[0]]; });
+      var world = [[90, -180], [90, 180], [-90, 180], [-90, -180]];
+      if (borderLL.length > 2) {
+        veilLayer = L.polygon([world, borderLL], veilPaint(isDarkNow())).addTo(map);
+        var bp = borderPaints(isDarkNow());
+        borderCasing = L.polyline(borderLL, {
+          color: bp.casing.color, opacity: bp.casing.opacity, weight: bp.casing.weight,
+          interactive: false, lineJoin: 'round'
+        }).addTo(map);
+        borderCore = L.polyline(borderLL, {
+          color: bp.core.color, opacity: bp.core.opacity, weight: bp.core.weight,
+          interactive: false, lineJoin: 'round'
+        }).addTo(map);
+      }
+
+      var feats = [];
+      Object.keys(d).forEach(function (name) {
+        if (name.charAt(0) === '_') return;
+        var ring = d[name];
+        if (!Array.isArray(ring) || ring.length < 3) return;
+        feats.push({
+          type: 'Feature', id: feats.length + 1,
+          properties: { name: name },
+          geometry: { type: 'Polygon', coordinates: [ring] }
+        });
+      });
+      meshLayer = L.geoJSON(
+        { type: 'FeatureCollection', features: feats },
+        { style: function () { return meshPaint(isDarkNow(), map.getZoom()); }, interactive: false }
+      ).addTo(map);
+      zonesReady = true;
+      if (pendingFeatures) { buildAlertLayers(pendingFeatures); pendingFeatures = null; }
+      restyleAlerts();
+    }).catch(function (e) { console.error('fallback: polygons fetch failed', e); });
+
+    map.on('zoomend', function () {
+      if (meshLayer) meshLayer.setStyle(meshPaint(isDarkNow(), map.getZoom()));
+    });
+
+    // ----- alert rendering from feature-state -----
+    function stateFor(id) {
+      var s = featureState['alerts-source'];
+      return (s && s[id]) || {};
+    }
+
+    function buildAlertLayers(geojson) {
+      if (alertsFill) { map.removeLayer(alertsFill); alertsFill = null; }
+      if (alertsStroke) { map.removeLayer(alertsStroke); alertsStroke = null; }
+      if (alertsGlow) { map.removeLayer(alertsGlow); alertsGlow = null; }
+      alertsFill = L.geoJSON(geojson, {
+        interactive: false,
+        style: function (f) {
+          var st = stateFor(f.id);
+          return {
+            stroke: false,
+            fillColor: st.fillColor || '#888888',
+            fillOpacity: (st.fillOpacity !== undefined ? st.fillOpacity : 0.01)
+          };
+        }
+      }).addTo(map);
+      alertsStroke = L.geoJSON(geojson, {
+        interactive: false,
+        style: function (f) {
+          var st = stateFor(f.id);
+          return {
+            color: st.lineColor || '#aaaaaa',
+            weight: 1.5,
+            opacity: st.lineOpacity || 0,
+            fill: false, fillOpacity: 0
+          };
+        }
+      }).addTo(map);
+      alertsGlow = L.geoJSON(geojson, {
+        interactive: false,
+        style: function (f) {
+          var st = stateFor(f.id);
+          return {
+            color: st.lineColor || 'transparent',
+            weight: glowWidth,
+            opacity: (st.lineOpacity || 0) * 0.6,
+            fill: false, fillOpacity: 0, lineJoin: 'round'
+          };
+        }
+      }).addTo(map);
+    }
+
+    var glowWidth = 3; // mirrors the alerts-glow pulse driven via setPaintProperty
+
+    function restyleAlerts() {
+      if (alertsFill) alertsFill.setStyle(alertsFill.options.style);
+      if (alertsStroke) alertsStroke.setStyle(alertsStroke.options.style);
+      if (alertsGlow) alertsGlow.setStyle(alertsGlow.options.style);
+      rebuildAlertLabels();
+    }
+
+    // Red zone-name labels, centered in the polygon, for zones under an active
+    // alert; overlapping neighbours give way (smaller zones keep their label).
+    function rebuildAlertLabels() {
+      Object.keys(alertLabelMarkers).forEach(function (k) {
+        map.removeLayer(alertLabelMarkers[k]);
+        delete alertLabelMarkers[k];
+      });
+      var src = sources['alerts-source'];
+      if (!src || !src.data) return;
+      var feats = src.data.features || [];
+      var active = [];
+      for (var i = 0; i < feats.length; i++) {
+        var st = stateFor(feats[i].id);
+        if (st.fillColor && (st.fillOpacity || 0) > 0.1) {
+          var c = ringCentroid(feats[i].geometry.coordinates[0]);
+          active.push({ name: feats[i].properties.name, center: c });
+        }
+      }
+      active.sort(function (a, b) { return a.center[1] - b.center[1]; });
+      var placed = [];
+      active.forEach(function (z) {
+        var pt = map.latLngToContainerPoint([z.center[1], z.center[0]]);
+        for (var i = 0; i < placed.length; i++) {
+          var dx = pt.x - placed[i].x, dy = pt.y - placed[i].y;
+          if (dx * dx + dy * dy < 28 * 28) return; // too close to a placed label
+        }
+        placed.push(pt);
+        var m = L.marker([z.center[1], z.center[0]], {
+          interactive: false,
+          icon: L.divIcon({ className: 'fb-alert-label', html: escapeHtml(z.name), iconSize: null })
+        }).addTo(map);
+        alertLabelMarkers[z.name] = m;
+      });
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    map.on('moveend', function () { rebuildAlertLabels(); fire('moveend'); });
+    map.on('move', function () { fire('move'); });
+    map.on('movestart', function () { fire('movestart'); });
+    map.on('zoomstart', function () { fire('zoomstart'); });
+    map.on('click', function (e) {
+      fire('click', { lngLat: { lng: e.latlng.lng, lat: e.latlng.lat } });
+    });
+
+    buildBasemap();
+
+    // ----- maplibregl.Map-compatible surface -----
+    var shim = {
+      on: function (type, layer, fn) {
+        if (typeof layer === 'function') { fn = layer; layer = null; }
+        if (type === 'load') {
+          setTimeout(function () { fn({ type: 'load' }); }, 0);
+          return shim;
+        }
+        if (type === 'idle') {
+          setTimeout(function () { fn({ type: 'idle' }); }, 1200);
+          return shim;
+        }
+        (listeners[type] = listeners[type] || []).push({ layer: layer, fn: fn });
+        return shim;
+      },
+      once: function (type, fn) {
+        if (type === 'load') { setTimeout(function () { fn({ type: 'load' }); }, 0); return shim; }
+        if (type === 'idle') { setTimeout(function () { fn({ type: 'idle' }); }, 1200); return shim; }
+        var wrapped = function (e) { shim.off(type, wrapped); fn(e); };
+        return shim.on(type, wrapped);
+      },
+      off: function (type, fn) {
+        var list = listeners[type] || [];
+        for (var i = list.length - 1; i >= 0; i--) {
+          if (list[i].fn === fn) list.splice(i, 1);
+        }
+        return shim;
+      },
+      fire: fire,
+
+      addSource: function (id, def) {
+        sources[id] = {
+          type: def && def.type,
+          data: def && def.data,
+          setData: function (d) {
+            this.data = d;
+            if (id === 'alerts-source') {
+              if (zonesReady) buildAlertLayers(d); else pendingFeatures = d;
+              restyleAlerts();
+            }
+            fire('sourcedata', { sourceId: id, isSourceLoaded: true });
+          }
+        };
+        if (id === 'alerts-source' && sources[id].data) {
+          if (zonesReady) buildAlertLayers(sources[id].data); else pendingFeatures = sources[id].data;
+        }
+        return shim;
+      },
+      getSource: function (id) { return sources[id]; },
+
+      addLayer: function (def) {
+        layers[def.id] = { def: def, paint: (def.paint || {}), layout: (def.layout || {}) };
+        layerOrder.push(def.id);
+        return shim;
+      },
+      getLayer: function (id) { return layers[id] ? layers[id].def : undefined; },
+      removeLayer: function (id) {
+        delete layers[id];
+        var i = layerOrder.indexOf(id);
+        if (i !== -1) layerOrder.splice(i, 1);
+        return shim;
+      },
+      moveLayer: function () { return shim; },
+      setPaintProperty: function (id, prop, value) {
+        if (layers[id]) layers[id].paint[prop] = value;
+        if (id === 'alerts-glow' && prop === 'line-width') { glowWidth = value; restyleAlerts(); }
+        return shim;
+      },
+      getPaintProperty: function (id, prop) { return layers[id] && layers[id].paint[prop]; },
+      setLayoutProperty: function (id, prop, value) {
+        if (layers[id]) layers[id].layout[prop] = value;
+        return shim;
+      },
+
+      setFeatureState: function (target, state) {
+        var s = featureState[target.source] = featureState[target.source] || {};
+        s[target.id] = Object.assign({}, s[target.id], state);
+        if (target.source === 'alerts-source') restyleAlerts();
+        return shim;
+      },
+      getFeatureState: function (target) {
+        var s = featureState[target.source];
+        return (s && s[target.id]) || {};
+      },
+      removeFeatureState: function (target, key) {
+        var s = featureState[target.source];
+        if (s && s[target.id]) {
+          if (key) delete s[target.id][key]; else delete s[target.id];
+        }
+        if (target.source === 'alerts-source') restyleAlerts();
+        return shim;
+      },
+
+      setStyle: function () {
+        buildBasemap();
+        if (veilLayer) veilLayer.setStyle(veilPaint(isDarkNow()));
+        if (meshLayer) meshLayer.setStyle(meshPaint(isDarkNow(), map.getZoom()));
+        if (borderLL && borderCasing && borderCore) {
+          var bp = borderPaints(isDarkNow());
+          borderCasing.setStyle({ color: bp.casing.color, opacity: bp.casing.opacity, weight: bp.casing.weight });
+          borderCore.setStyle({ color: bp.core.color, opacity: bp.core.opacity, weight: bp.core.weight });
+        }
+        restyleAlerts();
+        setTimeout(function () { fire('style.load'); }, 0);
+        return shim;
+      },
+      isStyleLoaded: function () { return true; },
+      loaded: function () { return true; },
+
+      getCenter: function () {
+        var c = map.getCenter();
+        return makeLngLat(c.lng, c.lat);
+      },
+      setCenter: function (c) {
+        var ll = Array.isArray(c) ? c : [c.lng, c.lat];
+        map.setView([ll[1], ll[0]], map.getZoom(), { animate: false });
+        return shim;
+      },
+      getZoom: function () { return map.getZoom(); },
+      setZoom: function (z) { map.setZoom(z); return shim; },
+      jumpTo: function (o) {
+        var c = o && o.center ? (Array.isArray(o.center) ? o.center : [o.center.lng, o.center.lat]) : null;
+        map.setView(c ? [c[1], c[0]] : map.getCenter(), (o && o.zoom) || map.getZoom(), { animate: false });
+        fire('moveend');
+        return shim;
+      },
+      flyTo: function (o) {
+        var c = o && o.center ? (Array.isArray(o.center) ? o.center : [o.center.lng, o.center.lat]) : map.getCenter();
+        var ll = Array.isArray(c) ? [c[1], c[0]] : [c.lat, c.lng];
+        map.flyTo(ll, (o && o.zoom) || map.getZoom(), { duration: 0.8 });
+        setTimeout(function () { fire('moveend'); }, 900);
+        return shim;
+      },
+      panBy: function (pt) { map.panBy(pt); return shim; },
+      fitBounds: function (b) {
+        var sw = b.getSouthWest ? b.getSouthWest() : null;
+        var ne = b.getNorthEast ? b.getNorthEast() : null;
+        if (sw && ne) map.fitBounds([[sw.lat, sw.lng], [ne.lat, ne.lng]]);
+        return shim;
+      },
+      getBounds: function () {
+        var b = map.getBounds();
+        return makeLngLatBounds(b.getSouthWest(), b.getNorthEast());
+      },
+      project: function (c) {
+        var ll = Array.isArray(c) ? [c[1], c[0]] : [c.lat, c.lng];
+        return map.latLngToContainerPoint(ll);
+      },
+      unproject: function (pt) {
+        var ll = map.containerPointToLatLng([pt.x !== undefined ? pt.x : pt[0], pt.y !== undefined ? pt.y : pt[1]]);
+        return makeLngLat(ll.lng, ll.lat);
+      },
+      queryRenderedFeatures: function (pt, opts) {
+        var ll = map.containerPointToLatLng([pt.x !== undefined ? pt.x : pt[0], pt.y !== undefined ? pt.y : pt[1]]);
+        return featuresAt({ lng: ll.lng, lat: ll.lat });
+      },
+
+      getContainer: function () { return container; },
+      getCanvas: function () { return container; },
+      getCanvasContainer: function () { return container; },
+      resize: function () { map.invalidateSize(); return shim; },
+      addControl: function () { return shim; },
+      remove: function () { map.remove(); },
+
+      dragPan: handlerStub(function () { map.dragging.enable(); }, function () { map.dragging.disable(); }),
+      scrollZoom: handlerStub(function () { map.scrollWheelZoom.enable(); }, function () { map.scrollWheelZoom.disable(); }),
+      doubleClickZoom: handlerStub(function () { map.doubleClickZoom.enable(); }, function () { map.doubleClickZoom.disable(); }),
+      touchZoomRotate: handlerStub(function () { map.touchZoom.enable(); }, function () { map.touchZoom.disable(); }),
+      boxZoom: handlerStub(function () { map.boxZoom.enable(); }, function () { map.boxZoom.disable(); }),
+      keyboard: handlerStub(function () { map.keyboard.enable(); }, function () { map.keyboard.disable(); }),
+      dragRotate: handlerStub(function () {}, function () {}),
+
+      getBearing: function () { return 0; },
+      getPitch: function () { return 0; },
+      setMaxBounds: function () { return shim; },
+      _leaflet: map
+    };
+
+    function handlerStub(on, off) {
+      return {
+        enable: function () { on(); return this; },
+        disable: function () { off(); return this; },
+        isEnabled: function () { return true; }
+      };
+    }
+
+    return shim;
+  }
+
+  // ----- small maplibregl value types -----
+
+  function makeLngLat(lng, lat) {
+    return {
+      lng: lng, lat: lat,
+      toArray: function () { return [lng, lat]; },
+      toString: function () { return 'LngLat(' + lng + ', ' + lat + ')'; },
+      wrap: function () { return makeLngLat(lng, lat); },
+      distanceTo: function () { return 0; }
+    };
+  }
+
+  function makeLngLatBounds(sw, ne) {
+    var west = sw.lng, south = sw.lat, east = ne.lng, north = ne.lat;
+    return {
+      extend: function (c) {
+        var lng = Array.isArray(c) ? c[0] : c.lng, lat = Array.isArray(c) ? c[1] : c.lat;
+        west = Math.min(west, lng); east = Math.max(east, lng);
+        south = Math.min(south, lat); north = Math.max(north, lat);
+        return this;
+      },
+      getWest: function () { return west; }, getEast: function () { return east; },
+      getSouth: function () { return south; }, getNorth: function () { return north; },
+      getSouthWest: function () { return makeLngLat(west, south); },
+      getNorthEast: function () { return makeLngLat(east, north); },
+      getCenter: function () { return makeLngLat((west + east) / 2, (south + north) / 2); }
+    };
+  }
+
+  function FbMarker(opts) {
+    this._opts = opts || {};
+    this._lngLat = [0, 0];
+    this._marker = null;
+  }
+  FbMarker.prototype.setLngLat = function (c) {
+    this._lngLat = Array.isArray(c) ? c : [c.lng, c.lat];
+    if (this._marker) this._marker.setLatLng([this._lngLat[1], this._lngLat[0]]);
+    return this;
+  };
+  FbMarker.prototype.getLngLat = function () { return makeLngLat(this._lngLat[0], this._lngLat[1]); };
+  FbMarker.prototype.addTo = function (mapShim) {
+    var map = mapShim._leaflet || mapShim;
+    var icon = window.L.divIcon({
+      className: 'fb-marker',
+      html: this._opts.element || '',
+      iconSize: null
+    });
+    this._marker = window.L.marker([this._lngLat[1], this._lngLat[0]], {
+      icon: icon, interactive: true, keyboard: false
+    }).addTo(map);
+    return this;
+  };
+  FbMarker.prototype.remove = function () {
+    if (this._marker) { this._marker.remove(); this._marker = null; }
+    return this;
+  };
+  FbMarker.prototype.getElement = function () { return this._opts.element; };
+  FbMarker.prototype.togglePopup = function () { return this; };
+
+  function FbPopup(opts) {
+    this._opts = opts || {};
+    this._content = null;
+    this._popup = null;
+    this._lngLat = [0, 0];
+  }
+  FbPopup.prototype.setLngLat = function (c) {
+    this._lngLat = Array.isArray(c) ? c : [c.lng, c.lat];
+    if (this._popup) this._popup.setLatLng([this._lngLat[1], this._lngLat[0]]);
+    return this;
+  };
+  FbPopup.prototype.setDOMContent = function (el) { this._content = el; return this; };
+  FbPopup.prototype.setHTML = function (h) { this._content = h; return this; };
+  FbPopup.prototype.setText = function (t) { this._content = escapeHtmlPop(t); return this; };
+  FbPopup.prototype.addTo = function (mapShim) {
+    var map = mapShim._leaflet || mapShim;
+    this._popup = window.L.popup({
+      closeButton: this._opts.closeButton !== false,
+      autoClose: this._opts.closeOnClick !== false,
+      className: this._opts.className || '',
+      offset: this._opts.offset ? window.L.point(this._opts.offset[0], this._opts.offset[1]) : undefined
+    })
+      .setLatLng([this._lngLat[1], this._lngLat[0]])
+      .setContent(this._content || '')
+      .openOn(map);
+    return this;
+  };
+  FbPopup.prototype.remove = function () {
+    if (this._popup) { this._popup.remove(); this._popup = null; }
+    return this;
+  };
+  FbPopup.prototype.isOpen = function () { return !!this._popup; };
+  function escapeHtmlPop(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function installMaplibreglShim() {
+    var g = window.maplibregl = window.maplibregl || {};
+    g.Marker = FbMarker;
+    g.Popup = FbPopup;
+    g.LngLat = function (lng, lat) { return makeLngLat(lng, lat); };
+    g.LngLatBounds = function (sw, ne) {
+      return makeLngLatBounds(
+        sw ? (Array.isArray(sw) ? { lng: sw[0], lat: sw[1] } : sw) : { lng: Infinity, lat: Infinity },
+        ne ? (Array.isArray(ne) ? { lng: ne[0], lat: ne[1] } : ne) : { lng: -Infinity, lat: -Infinity }
+      );
+    };
+    g.NavigationControl = function () {};
+    g.AttributionControl = function () {};
+    g.addProtocol = function () {};
+    g.setRTLTextPlugin = function () {};
+    g.Map = function (options) { return createMap(options); };
+    return g;
+  }
+
+  if (needed) installMaplibreglShim();
+
+  window.__redmapFallback = {
+    active: needed,
+    forced: forced,
+    createMap: createMap,
+    installMaplibreglShim: installMaplibreglShim,
+    helpers: {
+      webglAvailable: webglAvailable,
+      fallbackRequested: fallbackRequested,
+      buildFlavor: buildFlavor,
+      WARM: WARM,
+      patchLabelRules: patchLabelRules,
+      patchBoundaryRules: patchBoundaryRules,
+      meshPaint: meshPaint,
+      veilPaint: veilPaint,
+      borderPaints: borderPaints,
+      piecewise: piecewise,
+      pointInRing: pointInRing,
+      ringCentroid: ringCentroid,
+      pmtilesDefault: 'https://assets.redmap.dev/middle-east.slim-20261102.pmtiles',
+      attribution: ATTRIBUTION,
+      bannerText: BANNER_TEXT
+    }
+  };
+})();
