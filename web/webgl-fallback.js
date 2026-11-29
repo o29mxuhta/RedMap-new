@@ -179,6 +179,8 @@
     };
   }
 
+  var SCHEMATIC_MAX_ZOOM = 8;
+
   var ATTRIBUTION = '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 
   var BANNER_TEXT = 'הדפדפן לא הצליח להפעיל WebGL — מוצגת מפה חלופית פשוטה. כל ההתרעות ממשיכות להתעדכן.';
@@ -333,10 +335,29 @@
       });
       basemapLayer.addTo(map);
       if (basemapLayer.bringToBack) basemapLayer.bringToBack();
+      schematicBg = flavor.earth || flavor.background;
+      applySchematic();
       // Cross-tile labels land after neighbours render; one extra pass settles them.
       setTimeout(function () {
         try { basemapLayer && basemapLayer.rerenderTiles(); } catch (e) {}
       }, 2500);
+    }
+
+    // At zoom <= SCHEMATIC_MAX_ZOOM the normal map shows only the border and zone
+    // mesh on a flat background (no roads, water or labels). Match that.
+    var schematicBg = null;
+    function applySchematic() {
+      var flat = map.getZoom() <= SCHEMATIC_MAX_ZOOM;
+      var c = map.getContainer();
+      if (c && schematicBg) c.style.background = schematicBg;
+      if (basemapLayer && basemapLayer.getContainer) {
+        var bc = basemapLayer.getContainer();
+        if (bc) bc.style.display = flat ? 'none' : '';
+      }
+      if (veilLayer) {
+        if (flat) { if (map.hasLayer(veilLayer)) map.removeLayer(veilLayer); }
+        else if (!map.hasLayer(veilLayer)) { veilLayer.addTo(map); if (veilLayer.bringToBack) veilLayer.bringToBack(); }
+      }
     }
 
     function pmtilesUrl(style) {
@@ -358,6 +379,7 @@
       var world = [[90, -180], [90, 180], [-90, 180], [-90, -180]];
       if (borderLL.length > 2) {
         veilLayer = L.polygon([world, borderLL], veilPaint(isDarkNow())).addTo(map);
+        applySchematic();
         var bp = borderPaints(isDarkNow());
         borderCasing = L.polyline(borderLL, {
           color: bp.casing.color, opacity: bp.casing.opacity, weight: bp.casing.weight,
@@ -390,6 +412,7 @@
     }).catch(function (e) { console.error('fallback: polygons fetch failed', e); });
 
     map.on('zoomend', function () {
+      applySchematic();
       if (meshLayer) meshLayer.setStyle(meshPaint(isDarkNow(), map.getZoom()));
     });
 
