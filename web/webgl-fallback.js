@@ -345,7 +345,7 @@
 
     // At zoom <= SCHEMATIC_MAX_ZOOM the normal map shows only the border and zone
     // mesh on a flat background (no roads, water or labels). Match that.
-    var schematicBg = null;
+    var schematicBg;
     function applySchematic() {
       var flat = map.getZoom() <= SCHEMATIC_MAX_ZOOM;
       var c = map.getContainer();
