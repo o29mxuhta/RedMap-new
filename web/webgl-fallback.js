@@ -336,11 +336,13 @@
   // own header before serving tiles. Returns the plain URL when the pmtiles
   // library is unavailable (its FetchSource supplies the exact request rules).
   function makeRecoveringSource(pmtilesLib, httpUrl, originalUrl, onSwap) {
-    if (!pmtilesLib || !pmtilesLib.FetchSource) return httpUrl;
+    if (!pmtilesLib || !pmtilesLib.FetchSource || !pmtilesLib.PMTiles) return httpUrl;
     var slim = new pmtilesLib.FetchSource(httpUrl);
     var original = new pmtilesLib.FetchSource(originalUrl);
     var useOriginal = false;
-    return {
+    // protomaps-leaflet calls getZxy on a PMTiles instance, so wrap the
+    // recovering source in one rather than passing the raw source object.
+    return new pmtilesLib.PMTiles({
       getKey: function () { return httpUrl; },
       getBytes: function (offset, length, signal, etag) {
         var active = useOriginal ? original : slim;
@@ -355,7 +357,7 @@
           throw e;
         });
       }
-    };
+    });
   }
 
   // ---------- library bootstrap (runs synchronously during page parse) ------
