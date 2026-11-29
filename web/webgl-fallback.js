@@ -253,7 +253,29 @@
     return document.body.classList.contains('dark');
   }
 
+  // When the fallback is entered late (WebGL probe passed but MapLibre's constructor
+  // threw) the libraries were not requested at parse time. Load them synchronously.
+  function loadScriptSync(url) {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', url, false);
+    xhr.send(null);
+    if (xhr.status !== 200) throw new Error('webgl-fallback: could not load ' + url);
+    (0, eval)(xhr.responseText + '\n//# sourceURL=' + url);
+  }
+
+  function ensureLibs() {
+    if (!window.L) {
+      var link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = LEAFLET_CSS;
+      document.head.appendChild(link);
+      loadScriptSync(LEAFLET_JS);
+    }
+    if (!window.protomapsL) loadScriptSync(PROTOMAPS_LEAFLET_JS);
+  }
+
   function createMap(options) {
+    ensureLibs();
     var L = window.L, P = window.protomapsL;
     if (!L || !P) throw new Error('webgl-fallback: leaflet/protomaps-leaflet not loaded');
 
@@ -395,15 +417,18 @@
         }).addTo(map);
       }
 
+      // Same name filter, polygon nesting and feature ids as the page's buildPolygons().
       var feats = [];
       Object.keys(d).forEach(function (name) {
-        if (name.charAt(0) === '_') return;
-        var ring = d[name];
-        if (!Array.isArray(ring) || ring.length < 3) return;
+        var safe = name.toLowerCase();
+        if (safe.indexOf('border') !== -1 || safe.indexOf('israel') !== -1 || safe.indexOf('ישראל') !== -1) return;
+        var coords = d[name];
+        if (!Array.isArray(coords) || !coords.length || !Array.isArray(coords[0])) return;
+        var nested = Array.isArray(coords[0][0]);
         feats.push({
-          type: 'Feature', id: feats.length + 1,
+          type: 'Feature', id: feats.length,
           properties: { name: name },
-          geometry: { type: 'Polygon', coordinates: [ring] }
+          geometry: { type: 'Polygon', coordinates: nested ? coords : [coords] }
         });
       });
       meshLayer = L.geoJSON(
@@ -413,7 +438,12 @@
       zonesReady = true;
       if (pendingFeatures) { buildAlertLayers(pendingFeatures); pendingFeatures = null; }
       restyleAlerts();
-    }).catch(function (e) { console.error('fallback: polygons fetch failed', e); });
+    }).catch(function (e) {
+      console.error('fallback: polygons fetch failed', e);
+      // No mesh/border, but alerts must still draw.
+      zonesReady = true;
+      if (pendingFeatures) { buildAlertLayers(pendingFeatures); pendingFeatures = null; }
+    });
 
     map.on('zoomend', function () {
       applySchematic();
@@ -692,10 +722,16 @@
       dragPan: handlerStub(function () { map.dragging.enable(); }, function () { map.dragging.disable(); }),
       scrollZoom: handlerStub(function () { map.scrollWheelZoom.enable(); }, function () { map.scrollWheelZoom.disable(); }),
       doubleClickZoom: handlerStub(function () { map.doubleClickZoom.enable(); }, function () { map.doubleClickZoom.disable(); }),
-      touchZoomRotate: handlerStub(function () { map.touchZoom.enable(); }, function () { map.touchZoom.disable(); }),
+      touchZoomRotate: (function () {
+        var h = handlerStub(function () { map.touchZoom.enable(); }, function () { map.touchZoom.disable(); });
+        h.disableRotation = function () { return h; };
+        h.enableRotation = function () { return h; };
+        return h;
+      })(),
       boxZoom: handlerStub(function () { map.boxZoom.enable(); }, function () { map.boxZoom.disable(); }),
       keyboard: handlerStub(function () { map.keyboard.enable(); }, function () { map.keyboard.disable(); }),
       dragRotate: handlerStub(function () {}, function () {}),
+      touchPitch: handlerStub(function () {}, function () {}),
 
       getBearing: function () { return 0; },
       getPitch: function () { return 0; },
