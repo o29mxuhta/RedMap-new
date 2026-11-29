@@ -125,7 +125,7 @@
   // Foreign borders: keep only the dashed grey neighbour-country lines, exactly
   // the filter the WebGL style uses; Israel's own border and disputed outlines
   // come from locations_polygons.json `_border`, never from OSM boundaries.
-  function patchBoundaryRules(paintRules, isDark) {
+  function patchBoundaryRules(protomapsL, paintRules, isDark) {
     var found = [];
     for (var i = 0; i < paintRules.length; i++) {
       if (paintRules[i].dataLayer === 'boundaries') found.push(paintRules[i]);
@@ -138,10 +138,14 @@
       return (p.kind_detail !== undefined ? p.kind_detail <= 2 : true) &&
         !disp && p.adm0_l !== 'ISR' && p.adm0_r !== 'ISR';
     };
-    b0.symbolizer.color = { get: function () { return isDark ? '#b8b8b8' : '#8a8a8a'; } };
-    b0.symbolizer.width = { get: function () { return 1.3; } };
-    b0.symbolizer.opacity = { get: function () { return 0.75; } };
-    b0.symbolizer.dash = [4, 3];
+    // A fresh symbolizer: the constructor wraps dash in its interpolator class,
+    // which field-patching a plain array onto the old symbolizer never does.
+    b0.symbolizer = new protomapsL.LineSymbolizer({
+      color: isDark ? '#b8b8b8' : '#8a8a8a',
+      width: 1.3,
+      opacity: 0.75,
+      dash: [4, 3]
+    });
     for (var j = 1; j < found.length; j++) found[j].filter = function () { return false; };
     return paintRules;
   }
@@ -509,7 +513,7 @@
     function buildBasemap() {
       var isDark = isDarkNow();
       var flavor = buildFlavor(BASE_LIGHT, BASE_DARK, isDark);
-      var paintRules = patchBoundaryRules(P.paintRules(flavor), isDark);
+      var paintRules = patchBoundaryRules(P, P.paintRules(flavor), isDark);
       var pageLang = (typeof window.currentLang === 'string' && window.currentLang) || 'he';
       var labelRules = patchLabelRules(P, P.labelRules(flavor, pageLang), flavor, pageLang);
       var url = pmtilesUrl(options.style);
