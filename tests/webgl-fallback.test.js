@@ -141,11 +141,106 @@ assert(h.pointInRing(-1, 2, sq) === false, 'point west of ring');
 var ctr = h.ringCentroid(sq);
 assert(ctr[0] === 2 && ctr[1] === 2, 'ring centroid');
 
+// --- interior point for concave zones ---
+// U-shaped (concave) zone: its vertex-average centroid sits in the notch,
+// outside the polygon.
+var uShape = [[0, 0], [4, 0], [4, 4], [3, 4], [3, 1], [1, 1], [1, 4], [0, 4], [0, 0]];
+var uCtr = h.ringCentroid(uShape);
+assert(h.insidePolygon(uCtr[0], uCtr[1], [uShape]) === false, 'concave centroid really is outside');
+var ip = h.interiorPoint([uShape]);
+assert(h.insidePolygon(ip[0], ip[1], [uShape]) === true, 'interiorPoint lands inside a concave zone');
+var ip2 = h.interiorPoint([sq]);
+assert(ip2[0] === 2 && ip2[1] === 2, 'interiorPoint keeps an inside centroid');
+var holed = [sq, [[1, 1], [3, 1], [3, 3], [1, 3], [1, 1]]];
+assert(h.insidePolygon(0.5, 0.5, holed) === true, 'inside exterior, outside hole');
+assert(h.insidePolygon(2, 2, holed) === false, 'point in hole is not inside');
+assert(h.insidePolygon(5, 2, holed) === false, 'point outside exterior is not inside');
+
+// --- style-spec subset ---
+var props = { fillColor: '#123456', kind: 'line' };
+assert(h.evalExpr(['coalesce', ['get', 'missing'], '#951111'], {}) === '#951111', 'coalesce default');
+assert(h.evalExpr(['coalesce', ['get', 'fillColor'], '#951111'], props) === '#123456', 'coalesce get');
+assert(h.evalExpr(['get', 'kind'], props) === 'line', 'get');
+assert(h.evalExpr('#abcdef', props) === '#abcdef', 'literal passes through');
+assert(h.evalExpr(['literal', [3, 3]], props).join(',') === '3,3', 'literal array');
+assert(h.filterMatch(['==', ['get', 'kind'], 'line'], props) === true, 'filter == match');
+assert(h.filterMatch(['==', ['get', 'kind'], 'band'], props) === false, 'filter == miss');
+assert(h.filterMatch(undefined, props) === true, 'no filter matches');
+var lineSt = h.overlayStyle({ type: 'line', paint: { 'line-color': '#ff4444', 'line-width': 2.5, 'line-opacity': 0.8, 'line-dasharray': [10, 8] } })({ properties: {} });
+assert(lineSt.color === '#ff4444' && lineSt.weight === 2.5 && lineSt.dashArray === '10 8' && lineSt.fill === false,
+  'line style maps to leaflet incl. dashArray');
+var fillSt = h.overlayStyle({ type: 'fill', paint: { 'fill-color': ['coalesce', ['get', 'fillColor'], '#951111'], 'fill-opacity': ['coalesce', ['get', 'fillOpacity'], 0.08] } })({ properties: props });
+assert(fillSt.fillColor === '#123456' && fillSt.fillOpacity === 0.08 && fillSt.stroke === false,
+  'fill style resolves per-feature expressions');
+assert(h.isOverlayLayerDef({ type: 'fill', source: 'ellipse-overlays' }, { 'ellipse-overlays': { type: 'geojson' } }) === true,
+  'ellipse overlay layer def recognised');
+assert(h.isOverlayLayerDef({ type: 'heatmap', source: 'oref-heat' }, { 'oref-heat': { type: 'geojson' } }) === false,
+  'heatmap layers are not rendered');
+assert(h.isOverlayLayerDef({ type: 'fill', source: 'alerts-source' }, { 'alerts-source': { type: 'geojson' } }) === false,
+  'alerts layers keep their dedicated renderer');
+
+// --- slim-archive recovery ---
+function fakePmtiles(failOn) {
+  var calls = [];
+  var lib = {
+    FetchSource: function (url) {
+      this.getBytes = function (offset, length, signal) {
+        calls.push(url + ':' + offset);
+        if (signal && signal.aborted) return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        if (failOn === url) return Promise.reject(new Error('boom'));
+        return Promise.resolve({ data: new ArrayBuffer(length), etag: 'x', cacheControl: '', expires: '' });
+      };
+    }
+  };
+  return { lib: lib, calls: calls };
+}
+
+var fp = fakePmtiles('https://slim.example/m.pmtiles');
+var swapped = 0;
+var rs = h.makeRecoveringSource(fp.lib, 'https://slim.example/m.pmtiles', 'https://orig.example/m.pmtiles', function () { swapped++; });
+assert(typeof rs === 'object' && rs.getKey() === 'https://slim.example/m.pmtiles', 'recovering source wraps slim url');
+function step(fn) { return Promise.resolve().then(fn); }
+var recoveryDone = step(function () {
+  return rs.getBytes(0, 100).then(function () {
+    assert(false, 'slim failure propagates to the caller');
+  }, function (e) {
+    assert(e.message === 'boom', 'first failure rejects the in-flight read');
+  });
+}).then(function () {
+  return new Promise(function (r) { setTimeout(r, 0); }); // let the scheduled swap fire
+}).then(function () {
+  assert(swapped === 1, 'layer rebuild scheduled after swap');
+  return rs.getBytes(0, 100);
+}).then(function () {
+  assert(fp.calls.join('|') === 'https://slim.example/m.pmtiles:0|https://orig.example/m.pmtiles:0',
+    'later reads go to the original archive');
+  var fp2 = fakePmtiles(null);
+  var rs2 = h.makeRecoveringSource(fp2.lib, 'https://slim.example/m.pmtiles', 'https://orig.example/m.pmtiles');
+  var ab = { aborted: true };
+  return rs2.getBytes(0, 100, ab).then(function () {
+    assert(false, 'abort must not swap archives');
+  }, function (e) {
+    assert(e.name === 'AbortError', 'aborted reads propagate without swapping');
+    assert(fp2.calls.length === 1, 'abort does not touch the original archive');
+  });
+}).then(function () {
+  assert(h.makeRecoveringSource(null, 'https://a.example/x.pmtiles', 'https://b.example/y.pmtiles') === 'https://a.example/x.pmtiles',
+    'without pmtiles lib the plain url is used');
+  assert(h.pmtilesOriginal === 'https://assets.redmap.dev/middle-east.pmtiles', 'original archive url recorded');
+});
+
 // --- attribution / banner ---
 assert(h.attribution.indexOf('OpenStreetMap') !== -1, 'attribution credits OpenStreetMap');
 assert(h.attribution.indexOf('Leaflet') === -1 && h.attribution.indexOf('Protomaps') === -1,
   'attribution carries no library links');
 assert(h.bannerText.indexOf('WebGL') !== -1, 'banner explains the WebGL failure');
 
-console.log('webgl-fallback: ' + passed + ' passed, ' + failed + ' failed');
-process.exit(failed ? 1 : 0);
+recoveryDone.then(function () {
+  console.log('webgl-fallback: ' + passed + ' passed, ' + failed + ' failed');
+  process.exit(failed ? 1 : 0);
+}, function (e) {
+  failed++;
+  console.error('  FAIL: recovery chain threw: ' + (e && e.message));
+  console.log('webgl-fallback: ' + passed + ' passed, ' + failed + ' failed');
+  process.exit(1);
+});
