@@ -1275,7 +1275,8 @@
       pmtilesDefault: 'https://assets.redmap.dev/middle-east.slim-20261102.pmtiles',
       pmtilesOriginal: PMTILES_ORIGINAL_URL,
       attribution: ATTRIBUTION,
-      bannerText: BANNER_TEXT
+      bannerText: BANNER_TEXT,
+      installBanner: installBanner
     }
   };
 })();
