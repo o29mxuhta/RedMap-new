@@ -189,6 +189,8 @@
 
   var ATTRIBUTION = '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 
+  var PMTILES_ORIGINAL_URL = 'https://assets.redmap.dev/middle-east.pmtiles';
+
   var BANNER_TEXT = 'הדפדפן לא הצליח להפעיל WebGL — מוצגת מפה חלופית פשוטה. כל ההתרעות ממשיכות להתעדכן.';
   var BANNER_TEXT_FORCED = 'מצב מפה פשוטה (?renderer=simple) — ללא WebGL.';
 
@@ -211,6 +213,149 @@
     var sx = 0, sy = 0;
     for (var i = 0; i < n0; i++) { sx += pts[i][0]; sy += pts[i][1]; }
     return [sx / n0, sy / n0]; // [lng, lat]
+  }
+
+  // Full polygon test: inside the exterior ring and outside every hole.
+  function insidePolygon(lng, lat, coords) {
+    if (!pointInRing(lng, lat, coords[0])) return false;
+    for (var h = 1; h < coords.length; h++) {
+      if (pointInRing(lng, lat, coords[h])) return false;
+    }
+    return true;
+  }
+
+  // A vertex-average centroid falls outside a concave zone, landing its label
+  // in a neighbouring area. Keep the centroid when it is inside; otherwise scan
+  // the bounding box for an interior point, preferring the one farthest from
+  // the ring's vertices (a cheap pole-of-inaccessibility approximation).
+  function interiorPoint(coords) {
+    var ring = coords[0];
+    var c = ringCentroid(ring);
+    if (insidePolygon(c[0], c[1], coords)) return c;
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (var i = 0; i < ring.length; i++) {
+      if (ring[i][0] < minX) minX = ring[i][0];
+      if (ring[i][0] > maxX) maxX = ring[i][0];
+      if (ring[i][1] < minY) minY = ring[i][1];
+      if (ring[i][1] > maxY) maxY = ring[i][1];
+    }
+    var best = null, bestScore = -1;
+    for (var pass = 0; pass < 2 && !best; pass++) {
+      var steps = pass === 0 ? 24 : 96;
+      for (var gx = 0; gx <= steps; gx++) {
+        for (var gy = 0; gy <= steps; gy++) {
+          var x = minX + (maxX - minX) * gx / steps;
+          var y = minY + (maxY - minY) * gy / steps;
+          if (!insidePolygon(x, y, coords)) continue;
+          var score = Infinity;
+          for (var v = 0; v < ring.length; v++) {
+            var dx = ring[v][0] - x, dy = ring[v][1] - y;
+            var d2 = dx * dx + dy * dy;
+            if (d2 < score) score = d2;
+          }
+          if (score > bestScore) { bestScore = score; best = [x, y]; }
+        }
+      }
+    }
+    return best || c;
+  }
+
+  // ----- small style-spec evaluation (the subset the page's overlays use) ----
+
+  function numOr(v, dflt) { return (typeof v === 'number' && isFinite(v)) ? v : dflt; }
+
+  function evalExpr(expr, props) {
+    if (!Array.isArray(expr)) return expr;
+    var op = expr[0];
+    // A bare array (e.g. line-dasharray [10, 8]) is a literal value, not an expression.
+    if (typeof op !== 'string') return expr;
+    if (op === 'get') return props ? props[expr[1]] : undefined;
+    if (op === 'coalesce') {
+      for (var i = 1; i < expr.length; i++) {
+        var v = evalExpr(expr[i], props);
+        if (v !== null && v !== undefined) return v;
+      }
+      return null;
+    }
+    if (op === 'literal') return expr[1];
+    return undefined;
+  }
+
+  function filterMatch(filter, props) {
+    if (!Array.isArray(filter)) return true;
+    var op = filter[0];
+    if (op === '==') return evalExpr(filter[1], props) === evalExpr(filter[2], props);
+    if (op === '!=') return evalExpr(filter[1], props) !== evalExpr(filter[2], props);
+    if (op === 'all') {
+      for (var i = 1; i < filter.length; i++) if (!filterMatch(filter[i], props)) return false;
+      return true;
+    }
+    if (op === 'any') {
+      for (var j = 1; j < filter.length; j++) if (filterMatch(filter[j], props)) return true;
+      return false;
+    }
+    return true;
+  }
+
+  // MapLibre fill/line paint -> Leaflet path style, resolved per feature so
+  // data-driven values (e.g. ['coalesce', ['get', 'fillColor'], dflt]) work.
+  function overlayStyle(def) {
+    var paint = def.paint || {};
+    return function (f) {
+      var p = (f && f.properties) || {};
+      if (def.type === 'fill') {
+        return {
+          stroke: false,
+          fillColor: evalExpr(paint['fill-color'], p) || '#951111',
+          fillOpacity: numOr(evalExpr(paint['fill-opacity'], p), 0.1)
+        };
+      }
+      var st = {
+        color: evalExpr(paint['line-color'], p) || '#1d4ed8',
+        weight: numOr(evalExpr(paint['line-width'], p), 2),
+        opacity: numOr(evalExpr(paint['line-opacity'], p), 0.9),
+        fill: false, fillOpacity: 0
+      };
+      var da = evalExpr(paint['line-dasharray'], p);
+      if (Array.isArray(da)) st.dashArray = da.join(' ');
+      return st;
+    };
+  }
+
+  function isOverlayLayerDef(def, sources) {
+    if (!def || (def.type !== 'fill' && def.type !== 'line' && def.type !== 'circle')) return false;
+    if (!def.source || def.source === 'alerts-source') return false;
+    var src = sources && sources[def.source];
+    return !!(src && src.type === 'geojson');
+  }
+
+  // Slim-archive recovery, equivalent to the page's FallbackSource: the first
+  // failed (non-aborted) range request permanently switches reads to the
+  // original archive. Tile offsets handed out so far index the slim archive, so
+  // the caller rebuilds the layer via onSwap and the new archive re-reads its
+  // own header before serving tiles. Returns the plain URL when the pmtiles
+  // library is unavailable (its FetchSource supplies the exact request rules).
+  function makeRecoveringSource(pmtilesLib, httpUrl, originalUrl, onSwap) {
+    if (!pmtilesLib || !pmtilesLib.FetchSource) return httpUrl;
+    var slim = new pmtilesLib.FetchSource(httpUrl);
+    var original = new pmtilesLib.FetchSource(originalUrl);
+    var useOriginal = false;
+    return {
+      getKey: function () { return httpUrl; },
+      getBytes: function (offset, length, signal, etag) {
+        var active = useOriginal ? original : slim;
+        return active.getBytes(offset, length, signal, etag).then(function (v) {
+          return v;
+        }, function (e) {
+          if ((signal && signal.aborted) || (e && e.name === 'AbortError')) throw e;
+          if (useOriginal) throw e;
+          useOriginal = true;
+          console.error('fallback: slim PMTiles archive failed, switching to the original archive', e);
+          if (onSwap) setTimeout(onSwap, 0);
+          throw e;
+        });
+      }
+    };
   }
 
   // ---------- library bootstrap (runs synchronously during page parse) ------
@@ -319,7 +464,7 @@
       e.point = e.point || (e.lngLat ? map.latLngToContainerPoint([e.lngLat.lat, e.lngLat.lng]) : undefined);
       for (var i = 0; i < list.length; i++) {
         if (list[i].layer) {
-          var feats = featuresAt(e.lngLat);
+          var feats = featuresAt(e.lngLat, sourceForLayer(list[i].layer));
           if (!feats.length) continue;
           e.features = feats;
         }
@@ -327,21 +472,28 @@
       }
     }
 
-    function featuresAt(lngLat) {
+    // The source a layer-scoped listener hit-tests against (ellipse overlays
+    // etc.), defaulting to the alert zones.
+    function sourceForLayer(layerId) {
+      var l = layers[layerId];
+      return (l && l.def && l.def.source) || 'alerts-source';
+    }
+
+    function featuresAt(lngLat, sourceId) {
       var out = [];
-      var src = sources['alerts-source'];
+      var src = sources[sourceId || 'alerts-source'];
       if (!src || !src.data || !lngLat) return out;
       var feats = src.data.features || [];
       for (var i = 0; i < feats.length; i++) {
         var geom = feats[i].geometry;
-        if (!geom || geom.type !== 'Polygon') continue;
-        if (!pointInRing(lngLat.lng, lngLat.lat, geom.coordinates[0])) continue;
-        var inHole = false;
-        for (var h = 1; h < geom.coordinates.length; h++) {
-          if (pointInRing(lngLat.lng, lngLat.lat, geom.coordinates[h])) { inHole = true; break; }
-        }
-        if (!inHole) {
-          out.push({ id: feats[i].id, properties: feats[i].properties, geometry: geom });
+        if (!geom) continue;
+        var polys = geom.type === 'Polygon' ? [geom.coordinates]
+          : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+        for (var p = 0; p < polys.length; p++) {
+          if (insidePolygon(lngLat.lng, lngLat.lat, polys[p])) {
+            out.push({ id: feats[i].id, properties: feats[i].properties, geometry: geom });
+            break;
+          }
         }
       }
       return out;
@@ -361,7 +513,11 @@
       var url = pmtilesUrl(options.style);
       if (basemapLayer) { map.removeLayer(basemapLayer); basemapLayer = null; }
       basemapLayer = P.leafletLayer({
-        url: url,
+        // Recovering source: if the slim archive fails, reads switch to the
+        // original archive and the layer is rebuilt against its own header.
+        url: makeRecoveringSource(window.pmtiles, url, PMTILES_ORIGINAL_URL, function () {
+          buildBasemap();
+        }),
         paintRules: paintRules,
         labelRules: labelRules,
         backgroundColor: flavor.background,
@@ -464,10 +620,13 @@
       return (s && s[id]) || {};
     }
 
+    var alertPaths = {}; // feature id -> {fill, stroke, glow} Leaflet paths
+
     function buildAlertLayers(geojson) {
       if (alertsFill) { map.removeLayer(alertsFill); alertsFill = null; }
       if (alertsStroke) { map.removeLayer(alertsStroke); alertsStroke = null; }
       if (alertsGlow) { map.removeLayer(alertsGlow); alertsGlow = null; }
+      alertPaths = {};
       alertsFill = L.geoJSON(geojson, {
         interactive: false,
         style: function (f) {
@@ -503,7 +662,29 @@
           };
         }
       }).addTo(map);
+      [[alertsFill, 'fill'], [alertsStroke, 'stroke'], [alertsGlow, 'glow']].forEach(function (pair) {
+        pair[0].eachLayer(function (l) {
+          if (l.feature && l.feature.id !== undefined) {
+            (alertPaths[l.feature.id] = alertPaths[l.feature.id] || {})[pair[1]] = l;
+          }
+        });
+      });
       applyAlertVisibility();
+    }
+
+    // The activation rule shared by restyling and label placement.
+    function alertActive(st) {
+      return !!(st && st.fillColor && (st.fillOpacity || 0) > 0.1);
+    }
+
+    // Restyle only the paths of the feature whose state changed; a full
+    // restyleAlerts() redraws every zone on each alert update.
+    function restyleAlertFeature(id) {
+      var rec = alertPaths[id];
+      if (!rec) { restyleAlerts(); return; }
+      if (rec.fill) rec.fill.setStyle(alertsFill.options.style(rec.fill.feature));
+      if (rec.stroke) rec.stroke.setStyle(alertsStroke.options.style(rec.stroke.feature));
+      if (rec.glow) rec.glow.setStyle(alertsGlow.options.style(rec.glow.feature));
     }
 
     // Honour visibility set by the page (e.g. hiding alerts while the heatmap shows).
@@ -515,6 +696,66 @@
         if (hidden && map.hasLayer(layer)) map.removeLayer(layer);
         else if (!hidden && !map.hasLayer(layer)) layer.addTo(map);
       });
+    }
+
+    // ----- generic GeoJSON overlays (ellipse mode, prediction mode, ...) -----
+    var overlayLayers = {}; // layer id -> {def, sourceId, layer}
+
+    function renderOverlayLayer(def) {
+      var src = sources[def.source];
+      var data = (src && src.data) || { type: 'FeatureCollection', features: [] };
+      var layer = L.geoJSON(data, {
+        interactive: false,
+        filter: function (f) { return filterMatch(def.filter, (f && f.properties) || {}); },
+        style: def.type === 'circle' ? undefined : overlayStyle(def),
+        pointToLayer: def.type === 'circle' ? function (f, ll) {
+          var p = (f && f.properties) || {};
+          var paint = def.paint || {};
+          return L.circleMarker(ll, {
+            interactive: false,
+            radius: numOr(evalExpr(paint['circle-radius'], p), 6),
+            color: evalExpr(paint['circle-stroke-color'], p) || 'transparent',
+            weight: numOr(evalExpr(paint['circle-stroke-width'], p), 0),
+            opacity: 1,
+            fillColor: evalExpr(paint['circle-color'], p) || '#ffffff',
+            fillOpacity: numOr(evalExpr(paint['circle-opacity'], p), 1)
+          });
+        } : undefined
+      });
+      overlayLayers[def.id] = { def: def, sourceId: def.source, layer: layer };
+      layer.addTo(map);
+      applyOverlayVisibility(def.id);
+    }
+
+    function applyOverlayVisibility(id) {
+      var rec = overlayLayers[id];
+      if (!rec) return;
+      var hidden = layers[id] && layers[id].layout && layers[id].layout.visibility === 'none';
+      if (hidden && map.hasLayer(rec.layer)) map.removeLayer(rec.layer);
+      else if (!hidden && !map.hasLayer(rec.layer)) rec.layer.addTo(map);
+    }
+
+    // A source's data changed: reload every overlay layer drawn from it.
+    function refreshOverlaysForSource(sourceId) {
+      Object.keys(overlayLayers).forEach(function (lid) {
+        var rec = overlayLayers[lid];
+        if (rec.sourceId !== sourceId) return;
+        rec.layer.clearLayers();
+        var src = sources[sourceId];
+        if (src && src.data) rec.layer.addData(src.data);
+        applyOverlayVisibility(lid);
+      });
+    }
+
+    function refreshOverlayStyle(id) {
+      var rec = overlayLayers[id];
+      if (!rec) return;
+      if (rec.def.type === 'circle') {
+        // pointToLayer reads def.paint at creation time; rebuild the points.
+        refreshOverlaysForSource(rec.sourceId);
+      } else {
+        rec.layer.setStyle(overlayStyle(rec.def));
+      }
     }
 
     var glowWidth = 3; // mirrors the alerts-glow pulse driven via setPaintProperty
@@ -539,8 +780,9 @@
       var active = [];
       for (var i = 0; i < feats.length; i++) {
         var st = stateFor(feats[i].id);
-        if (st.fillColor && (st.fillOpacity || 0) > 0.1) {
-          var c = ringCentroid(feats[i].geometry.coordinates[0]);
+        if (alertActive(st)) {
+          // Interior point: a plain centroid can land outside a concave zone.
+          var c = interiorPoint(feats[i].geometry.coordinates);
           active.push({ name: feats[i].properties.name, center: c });
         }
       }
@@ -571,6 +813,9 @@
     map.on('zoomstart', function () { fire('zoomstart'); });
     map.on('click', function (e) {
       fire('click', { lngLat: { lng: e.latlng.lng, lat: e.latlng.lat } });
+    });
+    map.on('dblclick', function (e) {
+      fire('dblclick', { lngLat: { lng: e.latlng.lng, lat: e.latlng.lat } });
     });
 
     buildBasemap();
@@ -615,19 +860,31 @@
               if (zonesReady) buildAlertLayers(d); else pendingFeatures = d;
               restyleAlerts();
             }
+            refreshOverlaysForSource(id);
             fire('sourcedata', { sourceId: id, isSourceLoaded: true });
           }
         };
         if (id === 'alerts-source' && sources[id].data) {
           if (zonesReady) buildAlertLayers(sources[id].data); else pendingFeatures = sources[id].data;
         }
+        // Layers added before their source existed render now.
+        layerOrder.forEach(function (lid) {
+          var l = layers[lid];
+          if (l && l.def.source === id && isOverlayLayerDef(l.def, sources) && !overlayLayers[lid]) {
+            renderOverlayLayer(l.def);
+          }
+        });
         return shim;
       },
       getSource: function (id) { return sources[id]; },
 
       addLayer: function (def) {
-        layers[def.id] = { def: def, paint: (def.paint || {}), layout: (def.layout || {}) };
+        def.paint = def.paint || {};
+        def.layout = def.layout || {};
+        layers[def.id] = { def: def, paint: def.paint, layout: def.layout };
         layerOrder.push(def.id);
+        // Generic geojson overlays (ellipse/prediction geometry) paint too.
+        if (isOverlayLayerDef(def, sources)) renderOverlayLayer(def);
         return shim;
       },
       getLayer: function (id) { return layers[id] ? layers[id].def : undefined; },
@@ -635,25 +892,36 @@
         delete layers[id];
         var i = layerOrder.indexOf(id);
         if (i !== -1) layerOrder.splice(i, 1);
+        var rec = overlayLayers[id];
+        if (rec) {
+          if (map.hasLayer(rec.layer)) map.removeLayer(rec.layer);
+          delete overlayLayers[id];
+        }
         return shim;
       },
       moveLayer: function () { return shim; },
       setPaintProperty: function (id, prop, value) {
         if (layers[id]) layers[id].paint[prop] = value;
         if (id === 'alerts-glow' && prop === 'line-width') { glowWidth = value; restyleAlerts(); }
+        refreshOverlayStyle(id);
         return shim;
       },
       getPaintProperty: function (id, prop) { return layers[id] && layers[id].paint[prop]; },
       setLayoutProperty: function (id, prop, value) {
         if (layers[id]) layers[id].layout[prop] = value;
-        if (prop === 'visibility') applyAlertVisibility();
+        if (prop === 'visibility') { applyAlertVisibility(); applyOverlayVisibility(id); }
         return shim;
       },
 
       setFeatureState: function (target, state) {
         var s = featureState[target.source] = featureState[target.source] || {};
+        var before = alertActive(s[target.id]);
         s[target.id] = Object.assign({}, s[target.id], state);
-        if (target.source === 'alerts-source') restyleAlerts();
+        if (target.source === 'alerts-source') {
+          // Per-feature restyle; labels only move when activation changes.
+          restyleAlertFeature(target.id);
+          if (before !== alertActive(s[target.id])) rebuildAlertLabels();
+        }
         return shim;
       },
       getFeatureState: function (target) {
@@ -662,10 +930,14 @@
       },
       removeFeatureState: function (target, key) {
         var s = featureState[target.source];
+        var before = alertActive(s && s[target.id]);
         if (s && s[target.id]) {
           if (key) delete s[target.id][key]; else delete s[target.id];
         }
-        if (target.source === 'alerts-source') restyleAlerts();
+        if (target.source === 'alerts-source') {
+          restyleAlertFeature(target.id);
+          if (before !== alertActive(s && s[target.id])) rebuildAlertLabels();
+        }
         return shim;
       },
 
@@ -770,6 +1042,16 @@
       getBearing: function () { return 0; },
       getPitch: function () { return 0; },
       setMaxBounds: function () { return shim; },
+      // The page's anchor clamp writes transform.center mid-drag. Pan without
+      // restarting the gesture (noMoveStart) so the camera stays pinned at the
+      // boundary while the drag continues, instead of a setView resetting it.
+      transform: {
+        get center() { return shim.getCenter(); },
+        set center(ll) {
+          var c = Array.isArray(ll) ? ll : [ll.lng, ll.lat];
+          map.panTo([c[1], c[0]], { animate: false, noMoveStart: true });
+        }
+      },
       _leaflet: map
     };
 
@@ -810,7 +1092,8 @@
       getSouth: function () { return south; }, getNorth: function () { return north; },
       getSouthWest: function () { return makeLngLat(west, south); },
       getNorthEast: function () { return makeLngLat(east, north); },
-      getCenter: function () { return makeLngLat((west + east) / 2, (south + north) / 2); }
+      getCenter: function () { return makeLngLat((west + east) / 2, (south + north) / 2); },
+      isEmpty: function () { return west > east || south > north; }
     };
   }
 
@@ -927,7 +1210,15 @@
       piecewise: piecewise,
       pointInRing: pointInRing,
       ringCentroid: ringCentroid,
+      insidePolygon: insidePolygon,
+      interiorPoint: interiorPoint,
+      evalExpr: evalExpr,
+      filterMatch: filterMatch,
+      overlayStyle: overlayStyle,
+      isOverlayLayerDef: isOverlayLayerDef,
+      makeRecoveringSource: makeRecoveringSource,
       pmtilesDefault: 'https://assets.redmap.dev/middle-east.slim-20261102.pmtiles',
+      pmtilesOriginal: PMTILES_ORIGINAL_URL,
       attribution: ATTRIBUTION,
       bannerText: BANNER_TEXT
     }
