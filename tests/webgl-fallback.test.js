@@ -20,11 +20,14 @@ function loadFallback(opts) {
     write: function (s) { written.push(s); },
     createElement: function (tag) {
       if (tag === 'canvas') return { getContext: function () { return canvasCtx; } };
-      return { style: {}, set textContent(v) {}, appendChild: function () {} };
+      var el = { style: {}, _text: '', set textContent(v) { this._text = v; }, get textContent() { return this._text; }, appendChild: function () {} };
+      els.push(el);
+      return el;
     },
     head: { appendChild: function () {} },
     body: { appendChild: function () {}, classList: { contains: function () { return false; } } }
   };
+  var els = [];
   var sandbox = {
     window: { WebGLRenderingContext: {} },
     document: documentStub,
@@ -38,7 +41,7 @@ function loadFallback(opts) {
   sandbox.window.location = sandbox.location;
   vm.createContext(sandbox);
   vm.runInContext(src, sandbox);
-  return { fb: sandbox.window.__redmapFallback, written: written };
+  return { fb: sandbox.window.__redmapFallback, written: written, els: els };
 }
 
 // --- activation triggers ---
@@ -243,6 +246,9 @@ assert(h.attribution.indexOf('Leaflet') === -1 && h.attribution.indexOf('Protoma
   'attribution carries no library links');
 assert(h.bannerText.indexOf('WebGL') !== -1, 'banner explains the WebGL failure');
 assert(h.bannerText.indexOf('\u2066WebGL\u2069') !== -1, 'banner isolates the Latin word so RTL text keeps its order');
+h.installBanner(h.bannerText);
+var bannerEl = a.els[a.els.length - 1];
+assert(bannerEl.textContent.indexOf('\u2066WebGL\u2069') !== -1, 'the rendered banner element carries the bidi isolates');
 
 recoveryDone.then(function () {
   console.log('webgl-fallback: ' + passed + ' passed, ' + failed + ' failed');
