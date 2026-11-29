@@ -1538,6 +1538,8 @@ try {
 <script src="i18n.js"></script>
 <script src="https://unpkg.com/pmtiles@3/dist/pmtiles.js"></script>
 <script src="https://unpkg.com/@protomaps/basemaps@5.7.2/dist/basemaps.js"></script>
+<!-- 2D-canvas fallback: activates only when WebGL is unavailable or ?renderer=simple. Must load AFTER maplibre-gl.js - it replaces window.maplibregl's Map/Marker/Popup with shim implementations in fallback mode. -->
+<script src="webgl-fallback.js"></script>
 <script>
   var pageParams = new URLSearchParams(location.search);
 
@@ -2489,7 +2491,7 @@ var IS_SEA = ['in', ['get', 'kind'], ['literal', ['ocean', 'sea']]];
   var PMTILES_URL = 'pmtiles://' + PMTILES_HTTP_URL;
   var MAP_STYLE = buildMapStyle(isDarkActive, currentLang);
 
-var map = new maplibregl.Map({
+var __mapOptions = {
     container: 'map',
     style: MAP_STYLE,
     center: [savedCenter[1], savedCenter[0]], 
@@ -2509,7 +2511,24 @@ var map = new maplibregl.Map({
     maxTileCacheZoomLevels: 8,
     fadeDuration: 0,
     attributionControl: false
-});
+};
+// WebGL fallback: webgl-fallback.js has already swapped maplibregl.Map for its
+// 2D-canvas shim when WebGL is missing or ?renderer=simple was given. Even when
+// a WebGL context EXISTS the MapLibre constructor can still throw (GPU/driver
+// exhaustion - the 2026-11-29 incident), so construction is guarded and drops
+// to the same fallback instead of leaving a blank page.
+var map;
+try {
+    map = new maplibregl.Map(__mapOptions);
+} catch (mapErr) {
+    console.error('MapLibre construction failed, switching to 2D fallback', mapErr);
+    if (window.__redmapFallback) {
+        window.__redmapFallback.installMaplibreglShim();
+        map = window.__redmapFallback.createMap(__mapOptions);
+    } else {
+        throw mapErr;
+    }
+}
 
    // --- Map anchors: the view stays on the alert-polygon area ---------------
    // The camera CENTER is clamped to the _border outline shipped in
