@@ -102,7 +102,13 @@ var paintRules = [
   { dataLayer: 'boundaries', symbolizer: mkSym(), filter: function () { return true; } },
   { dataLayer: 'roads', symbolizer: mkSym(), filter: function () { return true; } }
 ];
-h.patchBoundaryRules(paintRules, false);
+var fakeP = { LineSymbolizer: function (o) {
+  this.color = { get: function () { return o.color; } };
+  this.width = { get: function () { return o.width; } };
+  this.opacity = { get: function () { return o.opacity; } };
+  this.dash = o.dash;
+} };
+h.patchBoundaryRules(fakeP, paintRules, false);
 var f0 = paintRules[0].filter;
 assert(f0(11, { props: { kind_detail: 2, adm0_l: 'ISR', adm0_r: 'LBN' } }) === false, 'ISR border dropped');
 assert(f0(11, { props: { kind_detail: 2, adm0_l: 'EGY', adm0_r: 'PSE' } }) === true, 'foreign non-disputed kept');
@@ -112,7 +118,7 @@ assert(paintRules[1].filter(11, { props: {} }) === false, 'extra boundary rules 
 assert(paintRules[2].filter(11, { props: {} }) === true, 'non-boundary rules untouched');
 assert(JSON.stringify(paintRules[0].symbolizer.dash) === '[4,3]', 'dashed [4,3] like the WebGL style');
 assert(paintRules[0].symbolizer.color.get() === '#8a8a8a', 'light foreign border color');
-h.patchBoundaryRules(paintRules, true);
+h.patchBoundaryRules(fakeP, paintRules, true);
 assert(paintRules[0].symbolizer.color.get() === '#b8b8b8', 'dark foreign border color');
 
 // --- mesh paint curve ---
