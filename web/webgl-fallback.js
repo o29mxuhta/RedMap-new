@@ -196,7 +196,7 @@
   var PMTILES_ORIGINAL_URL = 'https://assets.redmap.dev/middle-east.pmtiles';
 
   var BANNER_TEXT = 'הדפדפן לא הצליח להפעיל \u2066WebGL\u2069 — מוצגת מפה חלופית פשוטה. כל ההתרעות ממשיכות להתעדכן.';
-  var BANNER_TEXT_FORCED = 'מצב מפה פשוטה (\u2066?renderer=simple\u2069) — ללא \u2066WebGL\u2069.';
+  var BANNER_TEXT_FORCED = 'מצב מפה פשוטה \u2066(?renderer=simple)\u2069 — ללא \u2066WebGL\u2069.';
 
   // Point-in-polygon (ray cast) for a [lng,lat] ring.
   function pointInRing(lng, lat, ring) {
