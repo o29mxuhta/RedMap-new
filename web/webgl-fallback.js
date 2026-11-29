@@ -94,7 +94,8 @@
   //  - The library's own z>=9 locality rule ships without stroke/width
   //    attributes; its draw then throws mid-pass and silently kills ALL labels
   //    (and the tile-done callback). Patched with halo stroke/width.
-  function patchLabelRules(protomapsL, labelRules, flavor) {
+  function patchLabelRules(protomapsL, labelRules, flavor, lang) {
+    lang = lang || 'he';
     function attr(v) { return { get: function () { return v; } }; }
     var g = null, l9 = null, i;
     for (i = 0; i < labelRules.length; i++) {
@@ -110,7 +111,7 @@
     }
     if (g) {
       g.symbolizer = new protomapsL.CenteredTextSymbolizer({
-        labelProps: ['name:he', 'name'],
+        labelProps: ['name:' + lang, 'name'],
         fill: flavor.city_label,
         stroke: flavor.city_label_halo,
         width: 1,
@@ -290,6 +291,7 @@
     var sources = {};          // id -> {type, data, setData()}
     var layers = {};           // id -> {def, paint:{}, layout:{}}
     var layerOrder = [];
+    var moveToken = 0; // latest flyTo/jumpTo; stale flyTo timers must not fire moveend
     var alertLabelMarkers = {}; // zone name -> L.Marker
 
     var map = L.map(container, {
@@ -333,7 +335,12 @@
       for (var i = 0; i < feats.length; i++) {
         var geom = feats[i].geometry;
         if (!geom || geom.type !== 'Polygon') continue;
-        if (pointInRing(lngLat.lng, lngLat.lat, geom.coordinates[0])) {
+        if (!pointInRing(lngLat.lng, lngLat.lat, geom.coordinates[0])) continue;
+        var inHole = false;
+        for (var h = 1; h < geom.coordinates.length; h++) {
+          if (pointInRing(lngLat.lng, lngLat.lat, geom.coordinates[h])) { inHole = true; break; }
+        }
+        if (!inHole) {
           out.push({ id: feats[i].id, properties: feats[i].properties, geometry: geom });
         }
       }
@@ -349,7 +356,8 @@
       var isDark = isDarkNow();
       var flavor = buildFlavor(BASE_LIGHT, BASE_DARK, isDark);
       var paintRules = patchBoundaryRules(P.paintRules(flavor), isDark);
-      var labelRules = patchLabelRules(P, P.labelRules(flavor, 'he'), flavor);
+      var pageLang = (typeof window.currentLang === 'string' && window.currentLang) || 'he';
+      var labelRules = patchLabelRules(P, P.labelRules(flavor, pageLang), flavor, pageLang);
       var url = pmtilesUrl(options.style);
       if (basemapLayer) { map.removeLayer(basemapLayer); basemapLayer = null; }
       basemapLayer = P.leafletLayer({
@@ -495,6 +503,18 @@
           };
         }
       }).addTo(map);
+      applyAlertVisibility();
+    }
+
+    // Honour visibility set by the page (e.g. hiding alerts while the heatmap shows).
+    function applyAlertVisibility() {
+      [['alerts-fill', alertsFill], ['alerts-stroke', alertsStroke], ['alerts-glow', alertsGlow]].forEach(function (p) {
+        var layer = p[1];
+        if (!layer) return;
+        var hidden = layers[p[0]] && layers[p[0]].layout && layers[p[0]].layout.visibility === 'none';
+        if (hidden && map.hasLayer(layer)) map.removeLayer(layer);
+        else if (!hidden && !map.hasLayer(layer)) layer.addTo(map);
+      });
     }
 
     var glowWidth = 3; // mirrors the alerts-glow pulse driven via setPaintProperty
@@ -626,6 +646,7 @@
       getPaintProperty: function (id, prop) { return layers[id] && layers[id].paint[prop]; },
       setLayoutProperty: function (id, prop, value) {
         if (layers[id]) layers[id].layout[prop] = value;
+        if (prop === 'visibility') applyAlertVisibility();
         return shim;
       },
 
@@ -676,6 +697,7 @@
       getZoom: function () { return map.getZoom(); },
       setZoom: function (z) { map.setZoom(z); return shim; },
       jumpTo: function (o) {
+        moveToken++;
         var c = o && o.center ? (Array.isArray(o.center) ? o.center : [o.center.lng, o.center.lat]) : null;
         map.setView(c ? [c[1], c[0]] : map.getCenter(), (o && o.zoom) || map.getZoom(), { animate: false });
         fire('moveend');
@@ -685,14 +707,26 @@
         var c = o && o.center ? (Array.isArray(o.center) ? o.center : [o.center.lng, o.center.lat]) : map.getCenter();
         var ll = Array.isArray(c) ? [c[1], c[0]] : [c.lat, c.lng];
         map.flyTo(ll, (o && o.zoom) || map.getZoom(), { duration: 0.8 });
-        setTimeout(function () { fire('moveend'); }, 900);
+        var token = ++moveToken;
+        setTimeout(function () { if (token === moveToken) fire('moveend'); }, 900);
         return shim;
       },
       panBy: function (pt) { map.panBy(pt); return shim; },
-      fitBounds: function (b) {
+      fitBounds: function (b, o) {
         var sw = b.getSouthWest ? b.getSouthWest() : null;
         var ne = b.getNorthEast ? b.getNorthEast() : null;
-        if (sw && ne) map.fitBounds([[sw.lat, sw.lng], [ne.lat, ne.lng]]);
+        var lo = {};
+        if (o) {
+          var pd = o.padding;
+          if (typeof pd === 'number') { lo.paddingTopLeft = [pd, pd]; lo.paddingBottomRight = [pd, pd]; }
+          else if (pd) {
+            lo.paddingTopLeft = [pd.left || 0, pd.top || 0];
+            lo.paddingBottomRight = [pd.right || 0, pd.bottom || 0];
+          }
+          if (typeof o.maxZoom === 'number') lo.maxZoom = o.maxZoom;
+          if (o.animate === false || o.duration === 0) lo.animate = false;
+        }
+        if (sw && ne) map.fitBounds([[sw.lat, sw.lng], [ne.lat, ne.lng]], lo);
         return shim;
       },
       getBounds: function () {
@@ -766,6 +800,7 @@
     var west = sw.lng, south = sw.lat, east = ne.lng, north = ne.lat;
     return {
       extend: function (c) {
+        if (c && c.getSouthWest && c.getNorthEast) { this.extend(c.getSouthWest()); return this.extend(c.getNorthEast()); }
         var lng = Array.isArray(c) ? c[0] : c.lng, lat = Array.isArray(c) ? c[1] : c.lat;
         west = Math.min(west, lng); east = Math.max(east, lng);
         south = Math.min(south, lat); north = Math.max(north, lat);
@@ -792,10 +827,18 @@
   FbMarker.prototype.getLngLat = function () { return makeLngLat(this._lngLat[0], this._lngLat[1]); };
   FbMarker.prototype.addTo = function (mapShim) {
     var map = mapShim._leaflet || mapShim;
+    var html = this._opts.element || '';
+    if (html && typeof html !== 'string' && (!this._opts.anchor || this._opts.anchor === 'center')) {
+      // MapLibre centres the element on the point; Leaflet anchors a divIcon at its top-left.
+      var wrap = document.createElement('div');
+      wrap.style.cssText = 'position:absolute;left:0;top:0;transform:translate(-50%,-50%)';
+      wrap.appendChild(html);
+      html = wrap;
+    }
     var icon = window.L.divIcon({
       className: 'fb-marker',
-      html: this._opts.element || '',
-      iconSize: null
+      html: html,
+      iconSize: [0, 0]
     });
     this._marker = window.L.marker([this._lngLat[1], this._lngLat[0]], {
       icon: icon, interactive: true, keyboard: false
@@ -827,7 +870,7 @@
     var map = mapShim._leaflet || mapShim;
     this._popup = window.L.popup({
       closeButton: this._opts.closeButton !== false,
-      autoClose: this._opts.closeOnClick !== false,
+      closeOnClick: this._opts.closeOnClick !== false,
       className: this._opts.className || '',
       offset: this._opts.offset ? window.L.point(this._opts.offset[0], this._opts.offset[1]) : undefined
     })
