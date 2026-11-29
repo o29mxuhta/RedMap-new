@@ -392,8 +392,8 @@
       'background:#b45309;color:#fff;border-radius:8px;padding:6px 14px;font-size:13px;font-weight:600;' +
       'box-shadow:0 1px 6px rgba(0,0,0,.3);direction:rtl;font-family:Arial;unicode-bidi:isolate;' +
       'max-width:calc(100vw - 20px);box-sizing:border-box;text-align:center}' +
-      // Phones: the status card owns the top strip, so sit just below it, thin and clear of the rail.
-      '@media (max-width:600px){.fb-banner{top:auto;bottom:calc(env(safe-area-inset-bottom,0px) + 4px);' +
+      // Phones: the status card owns the top strip; sit just below it, right of the zoom/menu column.
+      '@media (max-width:600px){.fb-banner{left:calc(50% + 24px);width:max-content;max-width:calc(100vw - 110px);top:64px;' +
       'font-size:11px;padding:3px 10px;opacity:.92;pointer-events:none}' +
       '.leaflet-bottom.leaflet-right{right:auto;left:0}}' +
       '.fb-alert-label{background:#b91c1c;color:#fff;border:1.5px solid #7f1d1d;font-weight:700;' +
