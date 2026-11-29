@@ -195,8 +195,8 @@
 
   var PMTILES_ORIGINAL_URL = 'https://assets.redmap.dev/middle-east.pmtiles';
 
-  var BANNER_TEXT = 'הדפדפן לא הצליח להפעיל WebGL — מוצגת מפה חלופית פשוטה. כל ההתרעות ממשיכות להתעדכן.';
-  var BANNER_TEXT_FORCED = 'מצב מפה פשוטה (?renderer=simple) — ללא WebGL.';
+  var BANNER_TEXT = 'הדפדפן לא הצליח להפעיל \u2066WebGL\u2069 — מוצגת מפה חלופית פשוטה. כל ההתרעות ממשיכות להתעדכן.';
+  var BANNER_TEXT_FORCED = 'מצב מפה פשוטה (\u2066?renderer=simple\u2069) — ללא \u2066WebGL\u2069.';
 
   // Point-in-polygon (ray cast) for a [lng,lat] ring.
   function pointInRing(lng, lat, ring) {
@@ -377,9 +377,7 @@
   function installBanner(text) {
     var bar = document.createElement('div');
     bar.textContent = text;
-    bar.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);' +
-      'z-index:100001;background:#b45309;color:#fff;border-radius:8px;padding:6px 14px;' +
-      'font-size:13px;font-weight:600;box-shadow:0 1px 6px rgba(0,0,0,.3);direction:rtl;font-family:Arial';
+    bar.className = 'fb-banner';
     document.body.appendChild(bar);
   }
 
@@ -390,6 +388,14 @@
       // hiccup must never leave a painted tile hidden.
       '.leaflet-tile{visibility:inherit !important}' +
       '@keyframes fbpulse{0%{fill-opacity:.5}50%{fill-opacity:.25}100%{fill-opacity:.5}}' +
+      '.fb-banner{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:100001;' +
+      'background:#b45309;color:#fff;border-radius:8px;padding:6px 14px;font-size:13px;font-weight:600;' +
+      'box-shadow:0 1px 6px rgba(0,0,0,.3);direction:rtl;font-family:Arial;unicode-bidi:isolate;' +
+      'max-width:calc(100vw - 20px);box-sizing:border-box;text-align:center}' +
+      // Phones: the status card owns the top strip, so sit just below it, thin and clear of the rail.
+      '@media (max-width:600px){.fb-banner{top:auto;bottom:calc(env(safe-area-inset-bottom,0px) + 4px);' +
+      'font-size:11px;padding:3px 10px;opacity:.92;pointer-events:none}' +
+      '.leaflet-bottom.leaflet-right{right:auto;left:0}}' +
       '.fb-alert-label{background:#b91c1c;color:#fff;border:1.5px solid #7f1d1d;font-weight:700;' +
       'border-radius:6px;font-size:13px;padding:1px 6px;box-shadow:0 1px 4px rgba(0,0,0,.35);' +
       'white-space:nowrap;pointer-events:none}' +
@@ -444,6 +450,7 @@
     var layerOrder = [];
     var moveToken = 0; // latest flyTo/jumpTo; stale flyTo timers must not fire moveend
     var alertLabelMarkers = {}; // zone name -> L.Marker
+    var suppressedLabel = null; // zone whose name is already shown by the selection popup
 
     var map = L.map(container, {
       center: options.center ? [options.center[1], options.center[0]] : [31.4, 35.0],
@@ -454,7 +461,20 @@
       fadeAnimation: false,
       zoomAnimation: true
     });
-    L.control.zoom({ position: 'topleft' }).addTo(map);
+    var zoomCtl = L.control.zoom({ position: 'topleft' }).addTo(map);
+    // Reuse the page's own MapLibre control classes: its CSS and JS dock the zoom
+    // bar under the status card and the menu button beneath it.
+    (function () {
+      var bar = zoomCtl.getContainer();
+      var corner = bar && bar.parentNode;
+      if (corner) corner.classList.add('maplibregl-ctrl-top-left');
+      if (bar) bar.classList.add('maplibregl-ctrl-group');
+      var a = bar && bar.querySelectorAll('a');
+      if (a && a.length > 1) {
+        a[0].classList.add('maplibregl-ctrl-zoom-in');
+        a[1].classList.add('maplibregl-ctrl-zoom-out');
+      }
+    })();
     L.control.attribution({ position: 'bottomright', prefix: false })
       .addAttribution(ATTRIBUTION).addTo(map);
 
@@ -680,7 +700,9 @@
 
     // The activation rule shared by restyling and label placement.
     function alertActive(st) {
-      return !!(st && st.fillColor && (st.fillOpacity || 0) > 0.1);
+      // #888888 is the page's neutral selection highlight, never an alert colour.
+      return !!(st && st.fillColor && String(st.fillColor).toLowerCase() !== '#888888' &&
+        (st.fillOpacity || 0) > 0.1);
     }
 
     // Restyle only the paths of the feature whose state changed; a full
@@ -786,7 +808,7 @@
       var active = [];
       for (var i = 0; i < feats.length; i++) {
         var st = stateFor(feats[i].id);
-        if (alertActive(st)) {
+        if (alertActive(st) && feats[i].properties.name !== suppressedLabel) {
           // Interior point: a plain centroid can land outside a concave zone.
           var c = interiorPoint(feats[i].geometry.coordinates);
           active.push({ name: feats[i].properties.name, center: c });
@@ -1058,7 +1080,27 @@
           map.panTo([c[1], c[0]], { animate: false, noMoveStart: true });
         }
       },
-      _leaflet: map
+      _leaflet: map,
+      _fb: {
+        // The selection popup already names the zone: drop its duplicate red label.
+        suppressLabel: function (name) { suppressedLabel = name; rebuildAlertLabels(); },
+        // Centre a point in the open map (above the bottom sheet on phones).
+        centerInView: function (ll) {
+          var panel = document.getElementById('unified-panel');
+          var size = map.getSize();
+          var tx = size.x / 2, ty = size.y / 2;
+          if (panel && (panel.classList.contains('slim') || panel.classList.contains('full'))) {
+            var r = panel.getBoundingClientRect();
+            if (r.width && r.height) {
+              if (window.innerWidth <= 600) ty = Math.max(60, r.top / 2);
+              else if (r.height > size.y * 0.45) tx = Math.max(60, r.left / 2);
+            }
+          }
+          var pt = map.latLngToContainerPoint(ll);
+          var dx = pt.x - tx, dy = pt.y - ty;
+          if (Math.abs(dx) > 2 || Math.abs(dy) > 2) map.panBy([dx, dy], { animate: true, duration: 0.5 });
+        }
+      }
     };
 
     function handlerStub(on, off) {
@@ -1166,10 +1208,17 @@
       .setLatLng([this._lngLat[1], this._lngLat[0]])
       .setContent(this._content || '')
       .openOn(map);
+    if (this._opts.className === 'selected-label' && mapShim._fb) {
+      this._fbShim = mapShim;
+      var nm = typeof this._content === 'string' ? this._content : (this._content && this._content.textContent) || '';
+      mapShim._fb.suppressLabel(nm);
+      mapShim._fb.centerInView([this._lngLat[1], this._lngLat[0]]);
+    }
     return this;
   };
   FbPopup.prototype.remove = function () {
     if (this._popup) { this._popup.remove(); this._popup = null; }
+    if (this._fbShim) { var sh = this._fbShim; this._fbShim = null; sh._fb.suppressLabel(null); }
     return this;
   };
   FbPopup.prototype.isOpen = function () { return !!this._popup; };
