@@ -55,9 +55,13 @@ assert(unchangedReturns && unchangedReturns.length >= 2,
 
 // 4. minZoom stays 6.8 inside the map constructor options (whole-country
 //    zoom-out preserved); a comment or unrelated object must not satisfy this.
-var ctor = html.match(/new maplibregl\.Map\(\{[\s\S]*?\n\}\);/);
-assert(ctor, 'map constructor found');
-assert(ctor && /minZoom:\s*6\.8/.test(ctor[0]), 'constructor minZoom 6.8 preserved');
+//    Since the WebGL fallback the options live in __mapOptions, handed to both
+//    `new maplibregl.Map(__mapOptions)` and the Leaflet fallback constructor.
+var opts = html.match(/__mapOptions\s*=\s*\{[\s\S]*?\n\};/);
+assert(opts, 'map options object found');
+assert(opts && /minZoom:\s*6\.8/.test(opts[0]), 'constructor minZoom 6.8 preserved');
+assert(/new maplibregl\.Map\(__mapOptions\)/.test(html),
+  'map constructor passes __mapOptions');
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);
