@@ -94,7 +94,7 @@
   //  - The library's own z>=9 locality rule ships without stroke/width
   //    attributes; its draw then throws mid-pass and silently kills ALL labels
   //    (and the tile-done callback). Patched with halo stroke/width.
-  function patchLabelRules(protomapsL, labelRules, flavor, lang) {
+  function patchLabelRules(protomapsL, labelRules, flavor, lang, zoneRing) {
     lang = lang || 'he';
     function attr(v) { return { get: function () { return v; } }; }
     var g = null, l9 = null, i;
@@ -118,6 +118,32 @@
         lineHeight: 1.2,
         font: '400 12px sans-serif'
       });
+    }
+    // Settlement labels only inside the alert-zone area, like the WebGL style's
+    // 'within' filter. At place() time the point is in world pixels at the label
+    // zoom (tile origin + scaled tile coords, 256 px tiles), so it converts
+    // straight back to lon/lat for the point-in-outline test.
+    if (zoneRing && zoneRing.length > 2) {
+      for (i = 0; i < labelRules.length; i++) {
+        var pr = labelRules[i];
+        if (pr.dataLayer !== 'places' || !pr.symbolizer || typeof pr.symbolizer.place !== 'function') continue;
+        (function (sym) {
+          var orig = sym.place;
+          sym.place = function (layout, geom, feature) {
+            var pt = geom && geom[0] && geom[0][0];
+            if (pt && layout && typeof layout.zoom === 'number') {
+              var kind = feature && feature.props && feature.props.kind;
+              if (kind === 'locality' || kind === 'neighbourhood' || kind === 'macrohood') {
+                var n = 256 * Math.pow(2, layout.zoom);
+                var lng = pt.x / n * 360 - 180;
+                var lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * pt.y / n))) * 180 / Math.PI;
+                if (!pointInRing(lng, lat, zoneRing)) return undefined;
+              }
+            }
+            return orig.apply(this, arguments);
+          };
+        })(pr.symbolizer);
+      }
     }
     return labelRules;
   }
@@ -535,7 +561,7 @@
       var flavor = buildFlavor(BASE_LIGHT, BASE_DARK, isDark);
       var paintRules = patchBoundaryRules(P, P.paintRules(flavor), isDark);
       var pageLang = (typeof window.currentLang === 'string' && window.currentLang) || 'he';
-      var labelRules = patchLabelRules(P, P.labelRules(flavor, pageLang), flavor, pageLang);
+      var labelRules = patchLabelRules(P, P.labelRules(flavor, pageLang), flavor, pageLang, window.REDMAP_ZONE_RING);
       var url = pmtilesUrl(options.style);
       if (basemapLayer) { map.removeLayer(basemapLayer); basemapLayer = null; }
       basemapLayer = P.leafletLayer({
