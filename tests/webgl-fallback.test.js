@@ -98,6 +98,35 @@ assert(rules[2].symbolizer.options.width === 1 && rules[2].symbolizer.options.st
   'centered replacement carries halo stroke/width');
 assert(rules[0].symbolizer && !rules[0].symbolizer.centered, 'roads rules untouched');
 
+// --- zone-restricted settlement labels (2D fallback) ---
+// place() receives world pixels at the label zoom: lng = x/(256*2^z)*360-180.
+var zoneRing = [[34.0, 31.0], [35.0, 31.0], [35.0, 32.0], [34.0, 32.0], [34.0, 31.0]];
+var placed = [];
+function mkPlacer() { return { place: function (layout, geom, feature) { placed.push(feature.props.name); return [1]; } }; }
+var zoneRules = [
+  { dataLayer: 'places', minzoom: 9, symbolizer: mkPlacer() },
+  { dataLayer: 'places', maxzoom: 8, symbolizer: mkPlacer() },
+  { dataLayer: 'roads', symbolizer: mkPlacer() }
+];
+h.patchLabelRules({ CenteredTextSymbolizer: function () { this.place = mkPlacer().place; } }, zoneRules,
+  { city_label: '#333', city_label_halo: '#fff' }, 'he', zoneRing);
+function px(lng, lat, z) {
+  var n = 256 * Math.pow(2, z);
+  return { x: (lng + 180) / 360 * n,
+    y: (1 - Math.log(Math.tan(lat * Math.PI / 180) + 1 / Math.cos(lat * Math.PI / 180)) / Math.PI) / 2 * n };
+}
+function tryPlace(rule, name, kind, lng, lat, z) {
+  placed.length = 0;
+  var r = rule.symbolizer.place({ zoom: z }, [[px(lng, lat, z)]], { props: { name: name, kind: kind } });
+  return !!r && placed.length === 1;
+}
+assert(tryPlace(zoneRules[0], 'In', 'locality', 34.5, 31.5, 10) === true, 'fallback z>=9: place inside the zone is labeled');
+assert(tryPlace(zoneRules[0], 'Out', 'locality', 34.2, 30.5, 10) === false, 'fallback z>=9: place outside the zone is dropped');
+assert(tryPlace(zoneRules[1], 'In', 'locality', 34.5, 31.5, 7) === true, 'fallback z<=8: place inside the zone is labeled');
+assert(tryPlace(zoneRules[1], 'Out', 'locality', 33.5, 31.5, 7) === false, 'fallback z<=8: place outside the zone is dropped');
+assert(tryPlace(zoneRules[0], 'Reg', 'region', 33.0, 31.5, 10) === true, 'fallback: region labels are not restricted');
+assert(typeof zoneRules[2].symbolizer.place === 'function' && zoneRules[2].symbolizer.place.length === 3, 'fallback: non-places rules untouched');
+
 // --- boundary rules ---
 function mkSym() { return { color: { get: function () { return '#000'; } }, width: { get: function () { return 1; } }, opacity: { get: function () { return 1; } } }; }
 var paintRules = [
