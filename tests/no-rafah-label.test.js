@@ -73,5 +73,12 @@ cases.forEach(function (c) {
     assert(shown === c[3], l.id + ': ' + c[2] + (c[3] ? ' shown' : ' hidden'));
   });
 });
+// Wrong place kinds must not pass a settlement layer, even inside the zone.
+[[loc, ['region', 'country', 'neighbourhood', 'macrohood']], [sub, ['locality', 'region', 'country']]].forEach(function (pair) {
+  pair[1].forEach(function (kind) {
+    assert(ev(pair[0].filter, { kind: kind }, [34.78, 32.09]) === false,
+      pair[0].id + ': kind ' + kind + ' inside the zone is hidden');
+  });
+});
 console.log(passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);
