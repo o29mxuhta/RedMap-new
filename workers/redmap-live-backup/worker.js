@@ -100,7 +100,7 @@ async function fetchUpstreamSnapshot(pathname) {
     return { status: response.status, body: quietRollingHistory ? EMPTY_JSON_BODY : body, headers, cacheable };
 }
 
-const ALLOWED_ORIGINS = new Set(['https://redmap.me', 'https://redmap.dev']);
+const ALLOWED_ORIGINS = new Set(['https://redmap.me', 'https://redmap.dev', 'https://dev.redmap.me']);
 async function withAllowedCors(request, event) {
     const origin = request.headers.get('Origin');
     if (origin && !ALLOWED_ORIGINS.has(origin)) return new Response('Origin not allowed', {status:403,headers:{Vary:'Origin'}});
