@@ -63,7 +63,13 @@ function harness(backends, transport) {
 }
 
 function response(status) {
-  return { ok: status >= 200 && status < 300, status: status, headers: { get: function () { return null; } } };
+  return {
+    ok: status >= 200 && status < 300,
+    status: status,
+    headers: { get: function () { return null; } },
+    // apiFetch reads the body itself so the timeout covers a stalled body too.
+    text: function () { return Promise.resolve(''); }
+  };
 }
 
 var PROD = {
@@ -161,6 +167,28 @@ t.apiFetch('alerts').then(function (resp) {
   return h.apiFetch('alerts').then(function () {
     eq('dev failover target', h.state().PROXY_BASE, DEV.liveFallbacks[0]);
     ok('dev never falls back to production', h.calls.every(function (u) { return u.indexOf('api2.redmap.me') < 0; }), JSON.stringify(h.calls));
+  });
+}).then(function () {
+  // 8: sticky fallback, the whole fallback pool down, primary recovered -> the
+  // primary is still tried and the selection returns to it
+  var down = { primary: true, fallbacks: false };
+  var h = harness(PROD, function (url) {
+    if (url.indexOf(PROD.live) === 0) {
+      return down.primary ? Promise.reject(new Error('primary down')) : response(200);
+    }
+    return down.fallbacks ? Promise.reject(new Error('fallback down')) : response(200);
+  });
+  return h.apiFetch('alerts').then(function () {
+    eq('sticky moved to first fallback', h.state().PROXY_BASE, PROD.liveFallbacks[0]);
+    down.primary = false;
+    down.fallbacks = true;
+    h.calls.length = 0;
+    return h.apiFetch('alerts').then(function (resp) {
+      eq('recovered primary answers', resp.status, 200);
+      eq('primary tried after the fallback pool', h.calls.length, 3);
+      eq('recovered primary is used', h.calls[2].indexOf(PROD.live), 0);
+      eq('selection returns to the primary', h.state().PROXY_BASE, PROD.live);
+    });
   });
 }).then(function () {
   // 7: resetProxy returns to the primary and re-reads the fallback list
