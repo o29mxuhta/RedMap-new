@@ -12,6 +12,19 @@ compatibility_date = "2024-01-01"
 [vars]
 HISTORY_PROXY_URL = "https://oref-proxy.xanaxmap.workers.dev"
 
+# Relays for the history fetch, tried in this order. Service bindings, not HTTP:
+# a Worker cannot fetch another Worker on the same account over HTTP (Cloudflare
+# error 1042), which is what the HISTORY_PROXY_URL hop above hits — it never
+# reaches the relay. HISTORY_PROXY_URL stays as the last resort, for a relay on
+# another account.
+[[services]]
+binding = "RELAY_PRIMARY"
+service = "oref-relay-2"
+
+[[services]]
+binding = "RELAY_SECONDARY"
+service = "oref-relay-3"
+
 [triggers]
 crons = ["1/2 * * * *"]
 
