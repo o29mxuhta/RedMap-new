@@ -345,45 +345,97 @@ export default {
       }
     };
 
-    // Fetch from the history relay (single attempt, cron cadence provides retries)
+    // Relays, tried in order. Service bindings first: a Worker cannot fetch
+    // another Worker on the same Cloudflare account over HTTP (error 1042), and
+    // that is exactly what the old single HISTORY_PROXY_URL hop hit — the fetch
+    // never reached the relay, so every window failed while the cron kept
+    // running. A service binding reaches the same relay worker without the HTTP
+    // hop. HISTORY_PROXY_URL stays last, for a relay on another account.
     let entries;
     let upstreamStatus = '';
+    let relayUsed = '';
+    const relayFailures = [];
+    const headers = {};
+    // RELAY_KEY authenticates the worker to the upstream history relay, if the
+    // relay requires it.
+    if (env.RELAY_KEY) headers['X-Ingest-Key'] = env.RELAY_KEY;
+
+    const relays = [];
+    for (const name of ['RELAY_PRIMARY', 'RELAY_SECONDARY']) {
+      const binding = env[name];
+      if (binding) {
+        relays.push({
+          name,
+          request: () => binding.fetch('https://relay/api2/alarms-history'),
+        });
+      }
+    }
+    if (env.HISTORY_PROXY_URL) {
+      relays.push({
+        name: 'HISTORY_PROXY_URL',
+        request: () => fetch(`${env.HISTORY_PROXY_URL}/api2/alarms-history`, { headers }),
+      });
+    }
+
     try {
-      const headers = {};
-      // RELAY_KEY authenticates the worker to the upstream history relay, if the
-      // relay requires it.
-      if (env.RELAY_KEY) headers['X-Ingest-Key'] = env.RELAY_KEY;
-      const resp = await fetch(
-        `${env.HISTORY_PROXY_URL}/api2/alarms-history`,
-        { headers }
-      );
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => '');
-        const respHeaders = Object.fromEntries(resp.headers.entries());
-        console.error(`Error Fetch URL: ${env.HISTORY_PROXY_URL}/api2/alarms-history`);
-        console.error(`FETCH failed: HTTP ${resp.status}: ${body.slice(0, 200)}`);
-        console.error(`Response headers: ${JSON.stringify(respHeaders)}`);
-        await failAttempt();
-        return;
+      for (const relay of relays) {
+        let resp;
+        try {
+          resp = await relay.request();
+        } catch (e) {
+          relayFailures.push(`${relay.name}: ${e.message}`);
+          continue;
+        }
+        if (!resp.ok) {
+          const body = await resp.text().catch(() => '');
+          const respHeaders = Object.fromEntries(resp.headers.entries());
+          console.error(`Relay ${relay.name} failed: HTTP ${resp.status}: ${body.slice(0, 200)}`);
+          console.error(`Response headers: ${JSON.stringify(respHeaders)}`);
+          relayFailures.push(`${relay.name}: HTTP ${resp.status}`);
+          continue;
+        }
+        const text = (await resp.text()).replace(/^\uFEFF/, '');
+        let parsed;
+        try {
+          parsed = JSON.parse(text);
+        } catch (e) {
+          relayFailures.push(`${relay.name}: invalid JSON`);
+          continue;
+        }
+        if (!Array.isArray(parsed)) {
+          relayFailures.push(`${relay.name}: payload is not an array`);
+          continue;
+        }
+        const mapped = parsed.map(normalizeHistoryEntry);
+        const badIndex = mapped.findIndex(e => e === null);
+        if (badIndex !== -1) {
+          // Fail closed on this relay's payload: a malformed record must not be
+          // archived, and the next relay may serve a clean copy.
+          console.error(`Malformed history record at index ${badIndex} from ${relay.name}: ${JSON.stringify(parsed[badIndex]).slice(0, 200)}`);
+          relayFailures.push(`${relay.name}: malformed record`);
+          continue;
+        }
+        entries = mapped;
+        relayUsed = relay.name;
+        upstreamStatus = resp.headers.get('X-Upstream-Status') || '';
+        break;
       }
-      const text = (await resp.text()).replace(/^\uFEFF/, '');
-      const parsed = JSON.parse(text);
-      if (!Array.isArray(parsed)) throw new Error('payload is not an array');
-      entries = parsed.map(normalizeHistoryEntry);
-      const badIndex = entries.findIndex(e => e === null);
-      if (badIndex !== -1) {
-        console.error(`Malformed history record at index ${badIndex}: ${JSON.stringify(parsed[badIndex]).slice(0, 200)}`);
-        await failAttempt();
-        return; // fail closed: the next cron run retries this window
-      }
-      const dates = entries.map(e => e.alertDate).filter(Boolean).sort();
-      console.log(`Fetched ${entries.length} entries, API range: ${dates[0] || 'n/a'} – ${dates[dates.length - 1] || 'n/a'}`);
-      upstreamStatus = resp.headers.get('X-Upstream-Status') || '';
     } catch (e) {
       console.error(`Fetch exception: ${e.message}`);
-      await failAttempt();
-      return;
+      relayFailures.push(`unexpected: ${e.message}`);
     }
+
+    if (!entries) {
+      console.error(`No relay answered for timeslot ${timeslot}: ${relayFailures.join('; ') || 'no relay configured'}`);
+      await failAttempt();
+      return; // fail closed: the next cron run retries this window
+    }
+
+    if (relayUsed !== 'RELAY_PRIMARY') {
+      console.log(`Timeslot ${timeslot} served by ${relayUsed}${relayFailures.length ? ' (after ' + relayFailures.join('; ') + ')' : ''}`);
+    }
+    const dates = entries.map(e => e.alertDate).filter(Boolean).sort();
+    console.log(`Fetched ${entries.length} entries via ${relayUsed}, API range: ${dates[0] || 'n/a'} – ${dates[dates.length - 1] || 'n/a'}`);
 
     const filtered = entries
       .filter(e => e.alertDate >= windowStartStr && e.alertDate < windowEndStr);
