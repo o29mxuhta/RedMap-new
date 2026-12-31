@@ -366,7 +366,7 @@ export default {
       if (binding) {
         relays.push({
           name,
-          request: () => binding.fetch('https://relay/api2/alarms-history'),
+          request: () => binding.fetch('https://relay/api2/alarms-history', { headers }),
         });
       }
     }
@@ -394,7 +394,16 @@ export default {
           relayFailures.push(`${relay.name}: HTTP ${resp.status}`);
           continue;
         }
-        const text = (await resp.text()).replace(/^\uFEFF/, '');
+        let rawBody;
+        try {
+          rawBody = await resp.text();
+        } catch (e) {
+          // A body that fails mid-stream must not end the relay loop: the next
+          // relay may still answer this window.
+          relayFailures.push(`${relay.name}: body read failed: ${e.message}`);
+          continue;
+        }
+        const text = rawBody.replace(/^\uFEFF/, '');
         let parsed;
         try {
           parsed = JSON.parse(text);
@@ -415,9 +424,16 @@ export default {
           relayFailures.push(`${relay.name}: malformed record`);
           continue;
         }
+        const upstream = resp.headers.get('X-Upstream-Status') || '';
+        if (mapped.length === 0 && upstream !== '200') {
+          // An empty result is only "quiet" when the upstream status confirms
+          // it; otherwise a healthy relay may still have this window's records.
+          relayFailures.push(`${relay.name}: empty result without confirmed upstream status`);
+          continue;
+        }
         entries = mapped;
         relayUsed = relay.name;
-        upstreamStatus = resp.headers.get('X-Upstream-Status') || '';
+        upstreamStatus = upstream;
         break;
       }
     } catch (e) {
