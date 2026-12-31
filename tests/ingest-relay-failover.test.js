@@ -67,6 +67,9 @@ function binding(calls, name, behaviour) {
   return {
     fetch: async function (url) {
       calls.push(name + ' ' + url);
+      // The relay only serves the history route, so a wrong path must fail the
+      // run loudly instead of quietly passing the test.
+      if (url !== 'https://relay/api2/alarms-history') throw new Error('unexpected relay url: ' + url);
       return behaviour();
     },
   };
