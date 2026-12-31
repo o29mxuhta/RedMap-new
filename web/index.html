@@ -1817,17 +1817,40 @@ try {
       return {
         history: 'https://redmap-history-api-dev.xanaxmap.workers.dev',
         live: 'https://redmap-live-api-dev.xanaxmap.workers.dev',
+        liveFallbacks: [
+          'https://redmap-live-backup-dev.xanaxmap.workers.dev'
+        ],
         analytics: 'https://oref-proxy-dev.xanaxmap.workers.dev'
       };
     }
     return {
       history: 'https://history.redmap.me',
       live: 'https://api2.redmap.me',
+      // Tried in order when the primary fails. Both answer /api/alerts and
+      // /api/history from the same origin-independent relay, so a client can
+      // keep polling through a blocked or broken primary without a reload.
+      liveFallbacks: [
+        'https://api.redmap.me',
+        'https://redmap-live-backup2.xanaxmap.workers.dev'
+      ],
       analytics: 'https://oref-proxy.xanaxmap.workers.dev'
     };
   })();
   var HISTORY_BASE = BACKENDS.history;
   var PROXY_BASE = BACKENDS.live; 
+  // Live-proxy failover. BACKENDS.live is the primary; each liveFallbacks entry
+  // is tried in order when the primary fails (transport error, timeout, or a
+  // non-200 answer). The first host that answers becomes PROXY_BASE for the
+  // following polls, and the primary is retried once PROXY_RETRY_PRIMARY_MS has
+  // passed, so a recovered primary is not abandoned for the rest of the session.
+  var PROXY_FALLBACKS = (BACKENDS.liveFallbacks || []).slice();
+  var PROXY_RETRY_PRIMARY_MS = 300000; // 5 minutes
+  var PROXY_FETCH_TIMEOUT_MS = 5000;
+  var proxyPrimaryRetryAt = 0;
+  // Request bookkeeping for the shared selection: only a request started
+  // later than the current selection may change it (out-of-order guard).
+  var proxyRequestSeq = 0;
+  var proxyStateSeq = 0;
 
 // 2. Adjust this if your custom proxy uses a different route path (or leave empty if it handles endpoints at the root)
 var apiPrefix = '/api'; 
@@ -1856,35 +1879,110 @@ function fetchConcurrentRead(key, url, options, sameTaskOnly) {
 }
 
 function apiFetch(endpoint) {
-    var url = PROXY_BASE + apiPrefix + '/' + endpoint;
-
     // Add a cache-busting timestamp
-    url += '?_=' + new Date().getTime();
+    var query = '?_=' + new Date().getTime();
 
     if (typeof FF !== 'undefined' && FF.debugapi) {
-        url += '&debugapi=' + encodeURIComponent(FF.debugapi);
+        query += '&debugapi=' + encodeURIComponent(FF.debugapi);
     }
+
+    // A host that answered earlier keeps serving until the retry window ends,
+    // then the primary gets the next attempt.
+    if (proxyPrimaryRetryAt && Date.now() >= proxyPrimaryRetryAt) {
+        PROXY_BASE = BACKENDS.live;
+        proxyPrimaryRetryAt = 0;
+    }
+
+    // A request that started later owns the shared selection, so a slow request
+    // finishing out of order cannot move the pool back to an older host.
+    var requestSeq = ++proxyRequestSeq;
+
+    var candidates = [PROXY_BASE];
+    for (var i = 0; i < PROXY_FALLBACKS.length; i++) {
+        var fallback = PROXY_FALLBACKS[i];
+        if (fallback && candidates.indexOf(fallback) === -1) candidates.push(fallback);
+    }
+    // The primary is always tried: when every fallback is down and the sticky
+    // host is a fallback, a recovered primary must still get its chance before
+    // the poll gives up.
+    if (candidates.indexOf(BACKENDS.live) === -1) candidates.push(BACKENDS.live);
 
     // Transport failures must REJECT. Returning a synthetic empty payload here
     // would make a 403 geo-block, a 500, and a genuinely quiet sky
     // indistinguishable — the map would look calm and the status indicator
     // would report "connected" while the feed was dead. Callers are responsible
-    // for surfacing the error; see fetchLiveAlerts / fetchHistory.
-    return fetchConcurrentRead('api:' + endpoint, url, { cache: 'no-store' }, true)
-        .then(function(resp) {
-            if (!resp.ok) {
-                var err = new Error('HTTP ' + resp.status);
-                err.status = resp.status;
-                throw err;
-            }
-            return resp;
-        });
-}
+    // for surfacing the error; see fetchLiveAlerts / fetchHistory. A failed host
+    // is only skipped in favour of the next configured proxy; when every proxy
+    // has failed the last error is rethrown, so the caller still sees the
+    // failure instead of a fake quiet feed.
+    function attempt(index) {
+        var base = candidates[index];
+        var url = base + apiPrefix + '/' + endpoint + query;
+        var options = { cache: 'no-store' };
+        var timer = null;
+        if (typeof AbortController !== 'undefined') {
+            var controller = new AbortController();
+            options.signal = controller.signal;
+            timer = setTimeout(function() { controller.abort(); }, PROXY_FETCH_TIMEOUT_MS);
+        }
+        function stopTimer() {
+            if (timer !== null) { clearTimeout(timer); timer = null; }
+        }
+        // Keyed per host: concurrent polls of the same host still collapse into
+        // one request, and a fallback attempt never joins the primary's settled
+        // promise.
+        return fetchConcurrentRead('api:' + endpoint + '@' + base, url, options, true)
+            .then(function(resp) {
+                if (!resp.ok) {
+                    var err = new Error('HTTP ' + resp.status);
+                    err.status = resp.status;
+                    throw err;
+                }
+                // The body is read before the timeout is cleared: a host that
+                // sends headers and then stalls mid-body must still fail over.
+                var proof = feedRequestProof.get(resp);
+                return resp.text().then(function(body) {
+                    var answered = {
+                        ok: resp.ok,
+                        status: resp.status,
+                        headers: resp.headers,
+                        text: function() { return Promise.resolve(body); }
+                    };
+                    if (proof) feedRequestProof.set(answered, proof);
+                    return { response: answered, base: base };
+                });
+            })
+            .then(function(answered) {
+                stopTimer();
+                return answered;
+            })
+            .catch(function(err) {
+                stopTimer();
+                if (index + 1 >= candidates.length) throw err;
+                console.warn('apiFetch failover: ' + base + ' failed (' + (err && err.message) +
+                    '), trying ' + candidates[index + 1]);
+                return attempt(index + 1);
+            });
+    }
 
+    return attempt(0).then(function(answered) {
+        if (answered.base !== PROXY_BASE && requestSeq >= proxyStateSeq) {
+            PROXY_BASE = answered.base;
+            proxyPrimaryRetryAt = Date.now() + PROXY_RETRY_PRIMARY_MS;
+            proxyStateSeq = requestSeq;
+            console.warn('apiFetch switched live proxy to ' + answered.base);
+        }
+        return answered.response;
+    });
+}
   
   function resetProxy() {
     PROXY_BASE = BACKENDS.live;
     apiPrefix = '/api';
+    PROXY_FALLBACKS = (BACKENDS.liveFallbacks || []).slice();
+    proxyRequestSeq = 0;
+    proxyStateSeq = 0;
+    proxyPrimaryRetryAt = 0;
 }
    
 // --- Config ---
