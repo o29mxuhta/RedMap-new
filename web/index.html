@@ -914,7 +914,16 @@ function topThreats(name) {
 // the displayed one when it is the only active threat.
 function secondThreatOf(name, displayed) {
     var list = topThreats(name);
-    for (var i = 0; i < list.length; i++) { if (list[i] !== displayed) return list[i]; }
+    // A pre-alert is a lead-in, not a simultaneous threat. It must never own
+    // the border colour of a live concrete alert: the border draws at 0.9
+    // opacity over a 0.3 fill, so a yellow border made a red area read yellow
+    // at country zoom (bug report 2027-01-02 02:10, Rosh HaAyin).
+    var CONCRETE = { red: 1, purple: 1, brown: 1, hazmat: 1, earthquake: 1 };
+    for (var i = 0; i < list.length; i++) {
+        if (list[i] === displayed) continue;
+        if (list[i] === 'yellow' && CONCRETE[displayed]) continue;
+        return list[i];
+    }
     return displayed;
 }
 
@@ -973,6 +982,13 @@ function applyThreatEvent(name, title, state, since) {
     // an older event after a newer one, and the earthquake expiry window and
     // the cache restore both key off this timestamp - an older event must
     // not shrink it.
+    // A real alert fulfils the pre-alert that preceded it. Retire the yellow
+    // entry here, or the superseded pre-alert lingers for its full 30-minute
+    // expiry and keeps painting the alert's border yellow.
+    if (state !== 'yellow' && state !== 'green' && threats['yellow'] !== undefined) {
+        delete threats['yellow'];
+        if (locationThreatParts[name]) delete locationThreatParts[name]['yellow'];
+    }
     threats[state] = threats[state] === undefined ? effSince : Math.max(threats[state], effSince);
     var tid = threatIdIn(title);
     if (tid) {
