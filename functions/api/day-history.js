@@ -50,6 +50,26 @@ function jsonlToArray(text) {
   }
 }
 
+// Alerts from 23:00 are stored in the NEXT day's file (r2DateKey in the
+// ingestion worker moves them there), so every requested date also reads its
+// next-day file. Only that date's own late-evening records come back: the next
+// file also holds the following day's ordinary alerts, which do not belong in
+// this day's history. Damaged lines are skipped - the caller's parser already
+// tolerates a partially damaged file.
+function lateEveningRecords(text, date) {
+  const out = [];
+  for (const line of String(text || '').split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    const body = t.endsWith(',') ? t.slice(0, -1) : t;
+    let rec;
+    try { rec = JSON.parse(body); } catch (err) { continue; }
+    const when = rec && typeof rec.alertDate === 'string' ? rec.alertDate : '';
+    if (when.slice(0, 10) === date && when.slice(11, 13) === '23') out.push(body + ',\n');
+  }
+  return out.join('');
+}
+
 export async function onRequestOptions() {
   return corsPreflight();
 }
@@ -82,22 +102,22 @@ export async function onRequestGet(context) {
 
   let text = obj ? await obj.text() : '';
 
-  // Alerts from 23:00 are stored in the NEXT day's file (see r2DateKey in the
-  // ingestion worker), so today's view has to include it once it exists -
-  // otherwise the late-evening alerts disappear from today until tomorrow.
-  if (date === todayIsrael) {
+  // Late-evening (23:00) alerts of this date live in the next day's file, for
+  // past days as well as today. Merge only that slice of it.
+  try {
     const next = new Date(`${date}T12:00:00Z`);
     next.setUTCDate(next.getUTCDate() + 1);
-    try {
-      const nextObj = await context.env.HISTORY_BUCKET.get(`${next.toISOString().slice(0, 10)}.jsonl`);
-      if (nextObj) {
+    const nextObj = await context.env.HISTORY_BUCKET.get(`${next.toISOString().slice(0, 10)}.jsonl`);
+    if (nextObj) {
+      const late = lateEveningRecords(await nextObj.text(), date);
+      if (late) {
         obj = obj || nextObj;
-        text += await nextObj.text();
+        text += (text && !text.endsWith('\n') ? '\n' : '') + late;
       }
-    } catch (err) {
-      // The next-day merge is best effort: never fail today's view over it.
-      console.warn('day-history: next-day file unavailable', err && err.message);
     }
+  } catch (err) {
+    // The next-day merge is best effort: never fail this day over it.
+    console.warn('day-history: next-day file unavailable', err && err.message);
   }
 
   if (!obj) {
