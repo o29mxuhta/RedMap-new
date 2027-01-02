@@ -122,13 +122,18 @@ var rocket = 'ירי רקטות וטילים - היכנסו למרחב המוג�
 assert(classifyEvent(rocket) === 'red', 'rocket title classifies red');
 sandbox.applyThreatEvent(LOC, rocket, 'red', T0 + 60000);
 assert(displayed(LOC) === 'red', 'active red alert displayed, got ' + displayed(LOC));
+assert(sandbox.secondThreatOf(LOC, 'red') !== 'yellow',
+  'a pre-alert never owns the border of a live alert, got ' + sandbox.secondThreatOf(LOC, 'red'));
 
 section('3. Display clears when the alert ends');
 var endRockets = 'ירי רקטות וטילים - האירוע הסתיים';
 assert(classifyEvent(endRockets) === 'green', 'end title classifies green');
 var after = sandbox.applyThreatEvent(LOC, endRockets, 'green', T0 + 10 * 60000);
-assert(after === 'yellow' && displayed(LOC) === 'yellow',
-  'rocket end clears red; pre-alert yellow remains, got ' + displayed(LOC));
+// The real alert fulfilled the pre-alert, so the yellow entry is retired with
+// it (2027-01-02 hotfix). The area goes green; a spent pre-alert must not
+// resurface for its 30-minute expiry and repaint the area yellow.
+assert(after === 'green' && displayed(LOC) === 'green',
+  'rocket end clears red; the fulfilled pre-alert does not resurface, got ' + displayed(LOC));
 var allClear = 'ניתן לצאת מהמרחב המוגן';
 assert(classifyEvent(allClear) === 'green', 'generic all-clear classifies green');
 after = sandbox.applyThreatEvent(LOC, allClear, 'green', T0 + 11 * 60000);
