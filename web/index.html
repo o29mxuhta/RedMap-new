@@ -3,8 +3,15 @@
 <meta charset="utf-8">
 <link rel="icon" href="/icon-32.png" sizes="32x32">
 <link rel="icon" href="/icon-192.png" sizes="192x192">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#1a1a2e">
+<meta name="application-name" content="RedMap">
+<meta name="apple-mobile-web-app-title" content="RedMap">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>התרעות פיקוד העורף בזמן אמת</title>
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.css">
 <link rel="preconnect" href="https://unpkg.com" crossorigin>
@@ -914,7 +921,16 @@ function topThreats(name) {
 // the displayed one when it is the only active threat.
 function secondThreatOf(name, displayed) {
     var list = topThreats(name);
-    for (var i = 0; i < list.length; i++) { if (list[i] !== displayed) return list[i]; }
+    // A pre-alert is a lead-in, not a simultaneous threat. It must never own
+    // the border colour of a live concrete alert: the border draws at 0.9
+    // opacity over a 0.3 fill, so a yellow border made a red area read yellow
+    // at country zoom (bug report 2027-01-02 02:10, Rosh HaAyin).
+    var CONCRETE = { red: 1, purple: 1, brown: 1, hazmat: 1, earthquake: 1 };
+    for (var i = 0; i < list.length; i++) {
+        if (list[i] === displayed) continue;
+        if (list[i] === 'yellow' && CONCRETE[displayed]) continue;
+        return list[i];
+    }
     return displayed;
 }
 
@@ -973,6 +989,13 @@ function applyThreatEvent(name, title, state, since) {
     // an older event after a newer one, and the earthquake expiry window and
     // the cache restore both key off this timestamp - an older event must
     // not shrink it.
+    // A real alert fulfils the pre-alert that preceded it. Retire the yellow
+    // entry here, or the superseded pre-alert lingers for its full 30-minute
+    // expiry and keeps painting the alert's border yellow.
+    if (state !== 'yellow' && state !== 'green' && threats['yellow'] !== undefined) {
+        delete threats['yellow'];
+        if (locationThreatParts[name]) delete locationThreatParts[name]['yellow'];
+    }
     threats[state] = threats[state] === undefined ? effSince : Math.max(threats[state], effSince);
     var tid = threatIdIn(title);
     if (tid) {
@@ -8786,6 +8809,17 @@ function removeLocation(name) {
   el.href = 'https://github.com/o29mxuhta/claude-test/commit/' + sha;
   el.style.display = 'block';
 })();
+</script>
+<script>
+// PWA: register the service worker after the page has loaded, so installing it
+// never competes with the alert feed for bandwidth or main-thread time. sw.js is
+// network-first and hands every alert request straight to the network.
+window.addEventListener('load', function () {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(function () {});
+  } catch (e) {}
+});
 </script>
 </body>
 </html>
