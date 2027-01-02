@@ -80,6 +80,26 @@ export async function onRequestGet(context) {
     return errorResponse('Bad Gateway: history store unavailable', 502);
   }
 
+  let text = obj ? await obj.text() : '';
+
+  // Alerts from 23:00 are stored in the NEXT day's file (see r2DateKey in the
+  // ingestion worker), so today's view has to include it once it exists -
+  // otherwise the late-evening alerts disappear from today until tomorrow.
+  if (date === todayIsrael) {
+    const next = new Date(`${date}T12:00:00Z`);
+    next.setUTCDate(next.getUTCDate() + 1);
+    try {
+      const nextObj = await context.env.HISTORY_BUCKET.get(`${next.toISOString().slice(0, 10)}.jsonl`);
+      if (nextObj) {
+        obj = obj || nextObj;
+        text += await nextObj.text();
+      }
+    } catch (err) {
+      // The next-day merge is best effort: never fail today's view over it.
+      console.warn('day-history: next-day file unavailable', err && err.message);
+    }
+  }
+
   if (!obj) {
     if (date === todayIsrael) {
       return jsonResponse('[]', 'public, max-age=60');
@@ -87,7 +107,6 @@ export async function onRequestGet(context) {
     return errorResponse('Not Found', 404);
   }
 
-  const text = await obj.text();
   const result = jsonlToArray(text);
 
   if (result.recovered) {
