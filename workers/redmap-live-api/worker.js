@@ -24,6 +24,46 @@ const EDGE_CACHE_CONTROL = 's-maxage=4, max-age=3';
 // while one upstream fetch is still running share it instead of each fetching
 // Oref on their own. Module scope persists across requests within an isolate.
 const INFLIGHT_UPSTREAM = new Map();
+// Highest generation started per key. Only the newest generation may write the
+// edge cache, so a slow fetch that started earlier can never replace a fresher
+// snapshot that a later generation already cached.
+const INFLIGHT_GENERATION = new Map();
+// How long a joining request waits on a shared fetch before treating it as
+// abandoned: its originating request is gone, so its promise can never settle.
+// The originator itself waits on its own fetch with no timeout.
+const INFLIGHT_JOIN_TIMEOUT_MS = 5000;
+
+// Starts one upstream fetch and publishes it as the current in-flight entry.
+// The entry's promise is pre-handled so a request that stops waiting on it
+// (join timeout) never surfaces as an unhandled rejection.
+function beginInflight(key, pathname) {
+    const generation = (INFLIGHT_GENERATION.get(key) || 0) + 1;
+    INFLIGHT_GENERATION.set(key, generation);
+    const entry = { generation, promise: fetchUpstreamSnapshot(pathname) };
+    entry.promise.catch(() => {});
+    INFLIGHT_UPSTREAM.set(key, entry);
+    return entry;
+}
+
+// Drops an entry only if it is still the one this request owns: a newer
+// generation may already have replaced it, and deleting that would make the
+// next poll start a duplicate upstream fetch.
+function releaseInflight(key, entry) {
+    if (entry && INFLIGHT_UPSTREAM.get(key) === entry) INFLIGHT_UPSTREAM.delete(key);
+}
+
+// Awaits a shared fetch without hanging on one whose originating request is
+// gone. Resolves to the snapshot, or to undefined when the fetch failed or
+// never settled within INFLIGHT_JOIN_TIMEOUT_MS.
+function waitForInflight(entry) {
+    if (!entry) return Promise.resolve(undefined);
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(undefined), INFLIGHT_JOIN_TIMEOUT_MS); });
+    return Promise.race([entry.promise, timeout]).then(
+        snapshot => { clearTimeout(timer); return snapshot; },
+        () => { clearTimeout(timer); return undefined; }
+    );
+}
 
 const EMPTY_JSON_BODY = new TextEncoder().encode('[]').buffer;
 
@@ -152,21 +192,63 @@ async function handleRequest(request, event) {
                 }
             }
 
-            let sharedPromise = INFLIGHT_UPSTREAM.get(edgeCacheKey);
-            let originator = false;
-            if (!sharedPromise) {
-                originator = true;
-                sharedPromise = fetchUpstreamSnapshot(pathname);
-                INFLIGHT_UPSTREAM.set(edgeCacheKey, sharedPromise);
-            }
+            // A coalesced fetch can outlive the request that started it. Once
+            // that request ends, its promise can never settle (Workers drops
+            // the settlement), so awaiting it from a later request throws
+            // "This promise was created by a request that has since ended" and
+            // the key stays poisoned until the isolate is recycled - which is
+            // exactly how /api/alerts returned 500 for minutes on 2027-01-02.
+            // Two guards: expire stale entries, and on any await failure drop
+            // the entry and fetch for this request ourselves.
+            // A coalesced fetch can outlive the request that started it. Once
+            // that request ends, its promise can never settle (Workers drops
+            // the settlement), so awaiting it from a later request throws
+            // "This promise was created by a request that has since ended" and
+            // the key stays poisoned until the isolate is recycled - which is
+            // exactly how /api/alerts returned 500 for minutes on 2027-01-02.
+            // Guards: the originator owns its own fetch; a joining request that
+            // finds the shared fetch dead publishes ONE replacement that every
+            // other poll joins; and only the newest generation writes the edge
+            // cache, so a slow fetch cannot overwrite a fresher snapshot.
+            const existing = INFLIGHT_UPSTREAM.get(edgeCacheKey);
+            const isOriginator = !existing;
+            let entry = existing || beginInflight(edgeCacheKey, pathname);
+            let startedFetch = isOriginator;
             let snapshot;
-            try { snapshot = await sharedPromise; }
-            finally { if (originator) INFLIGHT_UPSTREAM.delete(edgeCacheKey); }
+            if (isOriginator) {
+                // This request is alive, so its own fetch will settle.
+                try {
+                    snapshot = await entry.promise;
+                } finally {
+                    releaseInflight(edgeCacheKey, entry);
+                }
+            } else {
+                snapshot = await waitForInflight(entry);
+                if (!snapshot) {
+                    // The shared fetch is dead (or never settled). Join the
+                    // replacement if another poll already published one, else
+                    // publish it ourselves - one retry, shared by everyone.
+                    releaseInflight(edgeCacheKey, entry);
+                    const current = INFLIGHT_UPSTREAM.get(edgeCacheKey);
+                    if (current && current.generation > entry.generation) {
+                        entry = current;
+                    } else {
+                        entry = beginInflight(edgeCacheKey, pathname);
+                        startedFetch = true;
+                    }
+                    try {
+                        snapshot = await entry.promise;
+                    } finally {
+                        releaseInflight(edgeCacheKey, entry);
+                    }
+                }
+            }
 
-            if (originator && snapshot.cacheable && edgeCache && event && typeof event.waitUntil === 'function') {
+            if (snapshot.cacheable && edgeCache && event && typeof event.waitUntil === 'function'
+                && entry.generation === INFLIGHT_GENERATION.get(edgeCacheKey)) {
                 event.waitUntil(edgeCache.put(edgeCacheKey, new Response(snapshot.body, { status: snapshot.status, headers: snapshot.headers })));
             }
-            return serveSharedSnapshot(snapshot.status, snapshot.body, snapshot.headers, url, originator ? 'MISS' : 'HIT');
+            return serveSharedSnapshot(snapshot.status, snapshot.body, snapshot.headers, url, startedFetch ? 'MISS' : 'HIT');
         }
 
         return new Response(JSON.stringify({ error: "Not Found: " + pathname }), { status: 404, headers: corsHeaders });
