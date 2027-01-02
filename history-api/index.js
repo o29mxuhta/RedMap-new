@@ -54,10 +54,21 @@ async function serveArchiveDay(url) {
     if(!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return archiveResponse(JSON.stringify({error:"Bad Request: ?date=YYYY-MM-DD required"}),400);
     if(typeof HISTORY_BUCKET === "undefined") return archiveResponse(JSON.stringify({error:"Archive unavailable"}),503);
     try {
-        const obj=await HISTORY_BUCKET.get(`${date}.jsonl`);
         const todayIsrael = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Jerusalem'}).format(new Date());
-        if(!obj) return date === todayIsrael ? archiveResponse('[]',200,'public, max-age=60') : archiveResponse(JSON.stringify({error:"Not Found"}),404);
-        const result=jsonlToArray(await obj.text());
+        const obj=await HISTORY_BUCKET.get(`${date}.jsonl`);
+        let text = obj ? await obj.text() : '';
+        // Alerts from 23:00 are stored in the NEXT day's file, so today's view
+        // has to include it once it exists.
+        if (date === todayIsrael) {
+            const next = new Date(`${date}T12:00:00Z`);
+            next.setUTCDate(next.getUTCDate() + 1);
+            try {
+                const nextObj = await HISTORY_BUCKET.get(`${next.toISOString().slice(0,10)}.jsonl`);
+                if (nextObj) text += await nextObj.text();
+            } catch (err) { /* best effort: never fail today's view over it */ }
+        }
+        if(!obj && !text) return date === todayIsrael ? archiveResponse('[]',200,'public, max-age=60') : archiveResponse(JSON.stringify({error:"Not Found"}),404);
+        const result=jsonlToArray(text);
         return archiveResponse(result.body,200,result.recovered?"public, max-age=60":(date < todayIsrael?"public, max-age=3600":"public, max-age=60"));
     } catch { return archiveResponse(JSON.stringify({error:"Archive unavailable"}),502); }
 }
