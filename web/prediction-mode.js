@@ -649,7 +649,7 @@
           var e=entries[i];
           // General readiness notices are not a launch warning: they must not
           // feed the prediction gate.
-          if(/הגברת ה?מוכנות/.test(e.title||''))continue;
+          if(/הגברת\s+ה?מוכנות/.test(e.title||''))continue;
           if(e.state==='yellow'&&e.alertDate>=windowStart&&e.alertDate<=lastRedTs)return true;
         }
       }
