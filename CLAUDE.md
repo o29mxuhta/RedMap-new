@@ -138,6 +138,7 @@ Do **not** use `cat`/`category` for classification — the same number is reused
 | `יש לשהות בסמיכות למרחב המוגן` | Stay near the shelter | 🟡 Yellow |
 | `התקרבו למרחב מוגן` | Approach a protected space (preparedness, milder than `היכנסו מייד`) | 🟡 Yellow |
 | `איום מלבנון - התקרבו למרחב מוגן` | Threat from Lebanon — approach a protected space | 🟡 Yellow |
+| `הגברת מוכנות` / `הגברת המוכנות` | Increased readiness: prepare for a significant threat (first seen 2027-01-02, nationwide) | 🟡 Yellow |
 | `ירי רקטות וטילים - האירוע הסתיים` | Rocket event over | 🟢 Green (fades) |
 | `חדירת כלי טיס עוין - האירוע הסתיים` | Aircraft event over | 🟢 Green (fades) |
 | `ניתן לצאת מהמרחב המוגן` | Can leave shelter | 🟢 Green (fades) |
@@ -151,7 +152,7 @@ Do **not** use `cat`/`category` for classification — the same number is reused
 | `רעידת אדמה` | Earthquake (real alert pushed via the Tru'a system, Oct 2024 press reports) | Orange `earthquake` (PROPOSED #ff8800, pending owner pick) |
 
 - Green titles are matched by substring (`הסתיים` — covers `האירוע הסתיים` and `אירוע חדירת מחבלים הסתיים`; `ניתן לצאת` (excluding titles that also contain `להישאר בקרבתו`), `החשש הוסר`, `יכולים לצאת`, `אינם צריכים לשהות`, `סיום שהייה בסמיכות`) to catch variants.
-- Yellow titles are matched by exact string or substring: `לשפר את המיקום למיגון המיטבי`, `להישאר בקרבתו`, `התקרבו למרחב מוגן` (substring — also catches the `איום מלבנון - …` prefixed form).
+- Yellow titles are matched by exact string or substring: `לשפר את המיקום למיגון המיטבי`, `להישאר בקרבתו`, `התקרבו למרחב מוגן` (substring — also catches the `איום מלבנון - …` prefixed form), `הגברת מוכנות` / `הגברת המוכנות` (substring; the archive title ends with a colon).
 - Threat titles (red `ירי רקטות וטילים`, purple `חדירת כלי טיס עוין`, brown `חדירת מחבלים`, hazmat `חומרים מסוכנים`, earthquake `רעידת אדמה`) are matched by **substring**, so combined forms like `<threat> - היכנסו למרחב המוגן` classify by threat. The green "ended" check runs first, so `<threat> - האירוע הסתיים` stays green.
 - API sometimes uses double spaces in titles — normalize with `.replace(/\s+/g, ' ')` before matching.
 - Unknown titles default to Red and log a console warning.
@@ -195,4 +196,3 @@ The live API is polled every 1s for immediate danger display. The history API is
 The Oref APIs geo-block non-Israeli IPs with **HTTP 403**. Pages Functions at `/api/*` check the colo — TLV users are proxied directly, non-TLV users get a 303 redirect to `/api2/*` which is handled by the placement-pinned Worker. See `docs/architecture.md` for details.
 
 **Cloudflare Worker cron triggers do not obey placement** — a cron worker always runs from a non-Israeli colo. Only fetch-triggered workers (including the placement-pinned Worker at `/api2/*`) reliably run from TLV.
-

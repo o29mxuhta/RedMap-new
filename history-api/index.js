@@ -20,6 +20,26 @@ async function handleRequest(request){
  return archiveResponse(JSON.stringify({error:'Not Found'}),404);
 }
 
+// Alerts from 23:00 are stored in the NEXT day's file (r2DateKey in the
+// ingestion worker moves them there), so every requested date also reads its
+// next-day file. Only that date's own late-evening records come back: the next
+// file also holds the following day's ordinary alerts, which do not belong in
+// this day's history. Damaged lines are skipped - the caller's parser already
+// tolerates a partially damaged file.
+function lateEveningRecords(text, date) {
+  const out = [];
+  for (const line of String(text || '').split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    const body = t.endsWith(',') ? t.slice(0, -1) : t;
+    let rec;
+    try { rec = JSON.parse(body); } catch (err) { continue; }
+    const when = rec && typeof rec.alertDate === 'string' ? rec.alertDate : '';
+    if (when.slice(0, 10) === date && when.slice(11, 13) === '23') out.push(body + ',\n');
+  }
+  return out.join('');
+}
+
 function jsonlToArray(text) {
   const trimmed = text.replace(/^﻿/, '').trimEnd();
   if (!trimmed) return { body: '[]', recovered: false };
@@ -54,10 +74,22 @@ async function serveArchiveDay(url) {
     if(!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return archiveResponse(JSON.stringify({error:"Bad Request: ?date=YYYY-MM-DD required"}),400);
     if(typeof HISTORY_BUCKET === "undefined") return archiveResponse(JSON.stringify({error:"Archive unavailable"}),503);
     try {
-        const obj=await HISTORY_BUCKET.get(`${date}.jsonl`);
         const todayIsrael = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Jerusalem'}).format(new Date());
-        if(!obj) return date === todayIsrael ? archiveResponse('[]',200,'public, max-age=60') : archiveResponse(JSON.stringify({error:"Not Found"}),404);
-        const result=jsonlToArray(await obj.text());
+        const obj=await HISTORY_BUCKET.get(`${date}.jsonl`);
+        let text = obj ? await obj.text() : '';
+        // Late-evening (23:00) alerts of this date live in the next day's file,
+        // for past days as well as today. Merge only that slice of it.
+        try {
+            const next = new Date(`${date}T12:00:00Z`);
+            next.setUTCDate(next.getUTCDate() + 1);
+            const nextObj = await HISTORY_BUCKET.get(`${next.toISOString().slice(0,10)}.jsonl`);
+            if (nextObj) {
+                const late = lateEveningRecords(await nextObj.text(), date);
+                if (late) text += (text && !text.endsWith('\n') ? '\n' : '') + late;
+            }
+        } catch (err) { /* best effort: never fail this day over it */ }
+        if(!obj && !text) return date === todayIsrael ? archiveResponse('[]',200,'public, max-age=60') : archiveResponse(JSON.stringify({error:"Not Found"}),404);
+        const result=jsonlToArray(text);
         return archiveResponse(result.body,200,result.recovered?"public, max-age=60":(date < todayIsrael?"public, max-age=3600":"public, max-age=60"));
     } catch { return archiveResponse(JSON.stringify({error:"Archive unavailable"}),502); }
 }
