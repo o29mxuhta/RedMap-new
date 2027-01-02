@@ -3,8 +3,15 @@
 <meta charset="utf-8">
 <link rel="icon" href="/icon-32.png" sizes="32x32">
 <link rel="icon" href="/icon-192.png" sizes="192x192">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#1a1a2e">
+<meta name="application-name" content="RedMap">
+<meta name="apple-mobile-web-app-title" content="RedMap">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>התרעות פיקוד העורף בזמן אמת</title>
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.css">
 <link rel="preconnect" href="https://unpkg.com" crossorigin>
@@ -8802,6 +8809,17 @@ function removeLocation(name) {
   el.href = 'https://github.com/o29mxuhta/claude-test/commit/' + sha;
   el.style.display = 'block';
 })();
+</script>
+<script>
+// PWA: register the service worker after the page has loaded, so installing it
+// never competes with the alert feed for bandwidth or main-thread time. sw.js is
+// network-first and hands every alert request straight to the network.
+window.addEventListener('load', function () {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(function () {});
+  } catch (e) {}
+});
 </script>
 </body>
 </html>

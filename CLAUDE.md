@@ -36,6 +36,8 @@ Function) and exercises a non-production code path.
 ## Structure
 
 - `web/index.html` — Single-file map page (all JS/CSS inline)
+- `web/manifest.webmanifest` + `web/sw.js` — PWA install metadata and the offline-shell service worker (network-first; alert requests are never intercepted — see "PWA" below)
+- `web/_headers` — Cloudflare Pages headers for `sw.js` (no-cache) and the manifest
 - `web/prediction-mode.js` — Launch-direction prediction overlay (lazy-loaded)
 - `web/cities_geo.json` — Location → [lat, lng] lookup
 - `functions/api/` — Pages Functions: proxy for TLV users, 303 redirect for non-TLV
@@ -84,6 +86,19 @@ When the user asks to change or extend the PMTiles coverage:
 3. **Update `maxBounds` in `web/index.html`** (search for `maxBounds`) to match the new bounding box.
 
 4. **Verify** by running `npx pmtiles show <url>` to confirm the new bounds.
+
+## PWA
+
+`web/manifest.webmanifest`, the Apple/theme meta tags in `web/index.html` and `web/sw.js` make
+the site installable. Hard rule: the service worker must never sit between a user and the alert
+feed — every alert request is cross-origin (`api2.redmap.me`, `history.redmap.me`, `*.workers.dev`)
+or an `/api*` path, and `sw.js` returns without calling `respondWith()` for all of them. Everything
+it does handle is network-first, so the cache is only an offline fallback. `tests/pwa.test.js` runs
+the real worker against a stub CacheStorage and fails if an alert request ever gets intercepted.
+
+Bump `CACHE_NAME` in `web/sw.js` when `PRECACHE_URLS` changes; `activate` deletes every other cache.
+The maskable icons (`web/icon-maskable-*.png`) keep the pin inside the 40% safe circle, which the
+same test verifies by decoding the PNG.
 
 ## Feature flags
 
