@@ -24,6 +24,9 @@ const EDGE_CACHE_CONTROL = 's-maxage=4, max-age=3';
 // while one upstream fetch is still running share it instead of each fetching
 // Oref on their own. Module scope persists across requests within an isolate.
 const INFLIGHT_UPSTREAM = new Map();
+// A shared fetch older than this is treated as abandoned: its originating
+// request is gone, so the promise can never settle.
+const INFLIGHT_TTL_MS = 5000;
 
 const EMPTY_JSON_BODY = new TextEncoder().encode('[]').buffer;
 
@@ -141,16 +144,38 @@ async function handleRequest(request, event) {
                 }
             }
 
-            let sharedPromise = INFLIGHT_UPSTREAM.get(edgeCacheKey);
+            // A coalesced fetch can outlive the request that started it. Once
+            // that request ends, its promise can never settle (Workers drops
+            // the settlement), so awaiting it from a later request throws
+            // "This promise was created by a request that has since ended" and
+            // the key stays poisoned until the isolate is recycled - which is
+            // exactly how /api/alerts returned 500 for minutes on 2027-01-02.
+            // Two guards: expire stale entries, and on any await failure drop
+            // the entry and fetch for this request ourselves.
+            let entry = INFLIGHT_UPSTREAM.get(edgeCacheKey);
+            if (entry && Date.now() - entry.startedAt > INFLIGHT_TTL_MS) {
+                INFLIGHT_UPSTREAM.delete(edgeCacheKey);
+                entry = null;
+            }
             let originator = false;
-            if (!sharedPromise) {
+            let sharedPromise;
+            if (!entry) {
                 originator = true;
                 sharedPromise = fetchUpstreamSnapshot(pathname);
-                INFLIGHT_UPSTREAM.set(edgeCacheKey, sharedPromise);
+                INFLIGHT_UPSTREAM.set(edgeCacheKey, { promise: sharedPromise, startedAt: Date.now() });
+            } else {
+                sharedPromise = entry.promise;
             }
             let snapshot;
-            try { snapshot = await sharedPromise; }
-            finally { if (originator) INFLIGHT_UPSTREAM.delete(edgeCacheKey); }
+            try {
+                snapshot = await sharedPromise;
+            } catch (inflightErr) {
+                INFLIGHT_UPSTREAM.delete(edgeCacheKey);
+                if (originator) throw inflightErr;
+                snapshot = await fetchUpstreamSnapshot(pathname);
+            } finally {
+                if (originator) INFLIGHT_UPSTREAM.delete(edgeCacheKey);
+            }
 
             if (originator && snapshot.cacheable && edgeCache && event && typeof event.waitUntil === 'function') {
                 event.waitUntil(edgeCache.put(edgeCacheKey, new Response(snapshot.body, { status: snapshot.status, headers: snapshot.headers })));
